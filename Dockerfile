@@ -1,0 +1,54 @@
+# One Dockerfile for every service: docker build --build-arg SERVICE=<name> .
+# Stages: deps (toolchain + third-party libs, cached) -> build (one target) -> runtime (slim-ish).
+
+FROM ubuntu:24.04 AS deps
+ARG DEBIAN_FRONTEND=noninteractive
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        build-essential cmake ninja-build pkg-config git ca-certificates \
+        librdkafka-dev libpqxx-dev nlohmann-json3-dev libhiredis-dev \
+        libmongoc-dev libbson-dev libssl-dev \
+    && rm -rf /var/lib/apt/lists/*
+
+# MongoDB C++ driver (not packaged for Ubuntu 24.04); built on the system C driver.
+ARG MONGOCXX_VERSION=3.10.2
+RUN git clone --depth 1 -b r${MONGOCXX_VERSION} https://github.com/mongodb/mongo-cxx-driver.git /tmp/mongocxx \
+ && cmake -S /tmp/mongocxx -B /tmp/mongocxx/build -G Ninja \
+        -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_STANDARD=17 -DBUILD_SHARED_LIBS=ON \
+        -DBUILD_VERSION=${MONGOCXX_VERSION} -DENABLE_TESTS=OFF -DBUILD_TESTING=OFF \
+        -DCMAKE_INSTALL_PREFIX=/usr/local \
+ && cmake --build /tmp/mongocxx/build && cmake --install /tmp/mongocxx/build \
+ && rm -rf /tmp/mongocxx
+
+# redis-plus-plus (not packaged); built on the system hiredis.
+ARG REDISPP_VERSION=1.3.13
+RUN git clone --depth 1 -b ${REDISPP_VERSION} https://github.com/sewenew/redis-plus-plus.git /tmp/redispp \
+ && cmake -S /tmp/redispp -B /tmp/redispp/build -G Ninja \
+        -DCMAKE_BUILD_TYPE=Release -DREDIS_PLUS_PLUS_CXX_STANDARD=17 \
+        -DREDIS_PLUS_PLUS_BUILD_TEST=OFF -DREDIS_PLUS_PLUS_BUILD_STATIC=OFF \
+        -DCMAKE_INSTALL_PREFIX=/usr/local \
+ && cmake --build /tmp/redispp/build && cmake --install /tmp/redispp/build \
+ && rm -rf /tmp/redispp \
+ && ldconfig
+
+FROM deps AS build
+ARG SERVICE
+WORKDIR /src
+COPY CMakeLists.txt ./
+COPY libs libs
+COPY services services
+# The build dir is a cache mount so rebuilds are incremental; copy the binary out of it.
+RUN --mount=type=cache,target=/src/build \
+    cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+ && cmake --build build --target ${SERVICE} \
+ && mkdir -p /out && cp build/services/${SERVICE}/${SERVICE} /out/app
+
+FROM ubuntu:24.04 AS runtime
+ARG DEBIAN_FRONTEND=noninteractive
+# The -dev packages pull in the matching runtime libs without hard-coding sonames.
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        ca-certificates librdkafka-dev libpqxx-dev libhiredis-dev libmongoc-dev \
+    && rm -rf /var/lib/apt/lists/*
+COPY --from=deps /usr/local/lib/ /usr/local/lib/
+RUN ldconfig
+COPY --from=build /out/app /usr/local/bin/app
+ENTRYPOINT ["/usr/local/bin/app"]

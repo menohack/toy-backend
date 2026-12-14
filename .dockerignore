@@ -1,0 +1,6 @@
+.git
+build
+out
+.vs
+.vscode
+*.md

@@ -1,0 +1,115 @@
+# Run from WSL:  docker compose up -d --build
+# Scale:         docker compose up -d --scale echo-pg=3 --scale echo-mongo=2
+# Topic UI:      docker compose --profile tools up -d console   ->  http://localhost:8080
+name: toy
+
+x-kafka-image: &kafka-image apache/kafka:3.9.1
+
+x-echo: &echo
+  image: toy/echo:dev
+  build:
+    context: .
+    args: { SERVICE: echo }
+  restart: unless-stopped
+  depends_on: &echo-deps
+    kafka-init: { condition: service_completed_successfully }
+
+services:
+  # ---------- shared infra ----------
+  kafka:
+    image: *kafka-image
+    environment:
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_LISTENERS: PLAINTEXT://:9092,CONTROLLER://:9093
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"
+    healthcheck:
+      test: ["CMD-SHELL", "/opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server localhost:9092 >/dev/null 2>&1"]
+      interval: 5s
+      timeout: 10s
+      retries: 30
+
+  kafka-init:
+    image: *kafka-image
+    depends_on:
+      kafka: { condition: service_healthy }
+    volumes:
+      - ./infra/kafka/create-topics.sh:/create-topics.sh:ro
+    entrypoint: ["sh", "/create-topics.sh"]
+
+  console:
+    image: redpandadata/console:v2.8.5
+    profiles: [tools]
+    environment:
+      KAFKA_BROKERS: kafka:9092
+    ports: ["8080:8080"]
+    depends_on:
+      kafka: { condition: service_healthy }
+
+  # ---------- echo (M0): the same binary against each store ----------
+  echo-pg-db:
+    image: postgres:17
+    environment:
+      POSTGRES_USER: toy
+      POSTGRES_PASSWORD: toy
+      POSTGRES_DB: echo
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U toy -d echo"]
+      interval: 2s
+      retries: 30
+
+  echo-mongo-db:
+    image: mongo:8.0
+    command: ["--replSet", "rs0", "--bind_ip_all"]
+    healthcheck:
+      # Also initiates the single-node replica set on first run (transactions and change streams need one).
+      test: ["CMD", "mongosh", "--quiet", "--eval",
+             "try { rs.status().ok } catch (e) { rs.initiate({_id: 'rs0', members: [{_id: 0, host: 'echo-mongo-db:27017'}]}).ok }"]
+      interval: 3s
+      start_period: 5s
+      retries: 30
+
+  echo-redis-db:
+    image: redis:7.4
+    command: ["redis-server", "--appendonly", "yes", "--appendfsync", "everysec"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 2s
+      retries: 30
+
+  echo-pg:
+    <<: *echo
+    environment:
+      STORE: pg
+      PG_URI: postgresql://toy:toy@echo-pg-db:5432/echo
+    depends_on:
+      <<: *echo-deps
+      echo-pg-db: { condition: service_healthy }
+
+  echo-mongo:
+    <<: *echo
+    environment:
+      STORE: mongo
+      MONGO_URI: mongodb://echo-mongo-db:27017/?replicaSet=rs0
+      MONGO_DB: echo
+    depends_on:
+      <<: *echo-deps
+      echo-mongo-db: { condition: service_healthy }
+
+  echo-redis:
+    <<: *echo
+    environment:
+      STORE: redis
+      REDIS_URI: tcp://echo-redis-db:6379
+    depends_on:
+      <<: *echo-deps
+      echo-redis-db: { condition: service_healthy }

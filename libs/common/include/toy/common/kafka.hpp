@@ -1,0 +1,69 @@
+#pragma once
+
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <stop_token>
+#include <string>
+#include <vector>
+
+namespace RdKafka {
+class Producer;
+class KafkaConsumer;
+}  // namespace RdKafka
+
+namespace toy::kafka {
+
+struct OutMessage {
+    std::string topic;
+    std::string key;
+    std::string value;
+};
+
+struct InMessage {
+    std::string topic;
+    std::int32_t partition = 0;
+    std::int64_t offset = 0;
+    std::string key;
+    std::string value;
+};
+
+// Idempotent producer (acks=all). Only the outbox relays use it: services never produce directly.
+class Producer {
+public:
+    Producer(const std::string& brokers, const std::string& client_id);
+    ~Producer();
+    Producer(const Producer&) = delete;
+    Producer& operator=(const Producer&) = delete;
+
+    // Produces every message and blocks until each has a delivery report.
+    // Throws if any message failed, so the caller keeps its outbox rows and retries.
+    void produce_and_wait(const std::vector<OutMessage>& msgs);
+
+private:
+    struct DeliveryCb;
+    std::unique_ptr<DeliveryCb> cb_;
+    std::unique_ptr<RdKafka::Producer> p_;
+};
+
+// Consumer-group member with manual commits: an offset is committed only after the handler returns,
+// so a crash mid-handler means redelivery (at-least-once). Handlers must be idempotent (inbox).
+class Consumer {
+public:
+    using Handler = std::function<void(const InMessage&)>;
+
+    Consumer(const std::string& brokers, const std::string& group_id, const std::string& client_id,
+             const std::vector<std::string>& topics);
+    ~Consumer();
+    Consumer(const Consumer&) = delete;
+    Consumer& operator=(const Consumer&) = delete;
+
+    // Polls until stop is requested. A handler exception is logged and the same message is retried
+    // after a backoff (blocking its partition): no dead-letter topic yet.
+    void run(std::stop_token st, const Handler& handler);
+
+private:
+    std::unique_ptr<RdKafka::KafkaConsumer> c_;
+};
+
+}  // namespace toy::kafka

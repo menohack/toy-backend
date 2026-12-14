@@ -206,7 +206,9 @@ flowchart LR
 
 ## Tech stack
 
-- C++20, CMake, vcpkg.
+- C++20 and CMake, built inside Docker with no vcpkg. Ubuntu 24.04 packages provide most
+  libraries; mongo-cxx-driver and redis-plus-plus are built from source in a cached `deps` stage.
+  There's one root `Dockerfile`, and `--build-arg SERVICE=<name>` picks which service it builds.
 - Kafka client: librdkafka (through `modern-cpp-kafka` or the plain C++ API; *TBD*).
 - Stores: libpqxx (Postgres), mongo-cxx-driver (MongoDB; a heavy vcpkg build), redis-plus-plus (Redis,
   built on hiredis).
@@ -218,7 +220,18 @@ flowchart LR
   container address in its heartbeat, and botclient runs inside the Compose network to reach them. In
   production, a fleet manager (Agones, or AccelByte's equivalent) would assign public ports.
 
-## Repo layout (planned)
+## Running (from WSL, repo root)
+
+```
+docker compose up -d --build                                  # everything
+docker compose up -d --scale echo-pg=3 --scale echo-mongo=2   # more instances
+docker compose logs -f echo-pg                                # a service's logs
+sh scripts/m0-check.sh                                        # outbox→Kafka→inbox, exactly once
+docker compose --profile tools up -d console                  # topic browser on :8080
+docker compose down -v                                        # stop and wipe all data
+```
+
+## Repo layout
 
 ```
 DESIGN.md
@@ -227,15 +240,26 @@ libs/common/        # kafka wrapper, envelope, config, logging
 libs/store-pg/      # pg wrapper + outbox relay (polling) + inbox
 libs/store-mongo/   # mongo wrapper + outbox relay (change stream) + inbox
 libs/store-redis/   # redis wrapper + Lua outbox/inbox + stream relay
-services/<name>/    # one dir per service: main.cpp, handlers, migrations/, Dockerfile
+services/<name>/    # one dir per service: src/, CMakeLists.txt (the root Dockerfile builds it)
+infra/kafka/        # create-topics.sh: every topic, its partitions and config
+scripts/            # checks and chaos helpers
 tools/botclient/
 ```
 
 ## Milestones
 
-- **M0 Skeleton:** Compose with Kafka, `libs/common`, and an echo service that proves the
+- **M0 Skeleton ✅** Compose with Kafka, `libs/common`, and an echo service that proves the
   outbox→Kafka→inbox path. Run it once against each store (Postgres, MongoDB and Redis), so all three
   adapters are proven before any real service is built.
+  - *How:* `services/echo` runs as `echo-pg`, `echo-mongo` and `echo-redis`. Each one pings through
+    its own outbox and consumes every store's pings through its inbox. `scripts/m0-check.sh` pauses
+    the pings and checks that each store received every ping exactly once.
+  - *Result:* 7 instances (pg×3, mongo×2, redis×2) went through 9 `kill -9`/restart cycles under
+    load. Every store still received every ping exactly once, and the inboxes skipped 381
+    redeliveries.
+  - *Learned:* `docker kill` doesn't trigger a restart policy, so simulate a crash with kill then
+    `docker start`. Rebalances cause commit failures ("generation id is not valid"), and the
+    redeliveries that follow are what the inbox exists for.
 - **M1 Login:** gateway + account; request/reply over Kafka.
 - **M2 Match loop:** matchmaking → director → gameserver → `match.completed`.
 - **M3 Consumers:** profile, inventory, leaderboard and telemetry, all reacting to events.
@@ -287,6 +311,11 @@ The first hire beyond that is an SRE/devops engineer, once there are real player
   handoff? (Use a fencing token or a Lua check-and-set.)
 - Redis durability: is `appendfsync everysec` with rebuild-from-Kafka enough for director, or should
   match records move to MongoDB?
+- Outbox ordering: with several relay instances, two outbox records with the same key can be
+  published out of order. Each claim method splits work by record, not by key: `SKIP LOCKED`, the
+  Mongo leases, and the Redis stream consumer group. Options: one active relay per service (a leader
+  lease), or relays that each own a hash range of keys. M2's per-player and per-match flows will
+  need one of these.
 - Do we need ordered, exactly-once handling anywhere, or is idempotent at-least-once enough everywhere?
 - Schema evolution: is `version` in the envelope enough, or do we use protobuf with a schema registry?
 - Language: this repo uses C++ because it's quickest for me, but my prep notes lean toward Rust or Go for a
