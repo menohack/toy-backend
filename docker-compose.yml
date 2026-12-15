@@ -18,6 +18,22 @@ x-redis: &redis
     interval: 2s
     retries: 30
 
+# A service's own MongoDB: a single-node replica set (transactions and change streams need one). The
+# healthcheck initiates it on first run; set `hostname:` to the service name so the member address
+# that rs.initiate() records is one other containers can resolve.
+x-mongo: &mongo
+  image: mongo:8.0
+  command: ["--replSet", "rs0", "--bind_ip_all"]
+  healthcheck:
+    test: ["CMD", "mongosh", "--quiet", "--eval", "try { rs.status().ok } catch (e) { rs.initiate().ok }"]
+    interval: 3s
+    start_period: 5s
+    retries: 30
+
+x-postgres-env: &postgres-env
+  POSTGRES_USER: toy
+  POSTGRES_PASSWORD: toy
+
 x-service-deps: &service-deps
   kafka-init: { condition: service_completed_successfully }
 
@@ -160,6 +176,78 @@ services:
       CAPACITY: 8
       MATCH_MS: 3000
     depends_on: *service-deps
+
+  # ---------- consumers (M3) ----------
+  profile-db:
+    <<: *mongo
+    hostname: profile-db
+
+  profile:
+    image: toy/profile:dev
+    build:
+      context: .
+      args: { SERVICE: profile }
+    restart: unless-stopped
+    environment:
+      MONGO_URI: mongodb://profile-db:27017/?replicaSet=rs0
+      MONGO_DB: profile
+    depends_on:
+      <<: *service-deps
+      profile-db: { condition: service_healthy }
+
+  inventory-db:
+    image: postgres:17
+    environment:
+      <<: *postgres-env
+      POSTGRES_DB: inventory
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U toy -d inventory"]
+      interval: 2s
+      retries: 30
+
+  inventory:
+    image: toy/inventory:dev
+    build:
+      context: .
+      args: { SERVICE: inventory }
+    restart: unless-stopped
+    environment:
+      PG_URI: postgresql://toy:toy@inventory-db:5432/inventory
+    depends_on:
+      <<: *service-deps
+      inventory-db: { condition: service_healthy }
+
+  leaderboard-db:
+    <<: *redis
+
+  leaderboard:
+    image: toy/leaderboard:dev
+    build:
+      context: .
+      args: { SERVICE: leaderboard }
+    restart: unless-stopped
+    environment:
+      REDIS_URI: tcp://leaderboard-db:6379
+    depends_on:
+      <<: *service-deps
+      leaderboard-db: { condition: service_healthy }
+
+  telemetry-db:
+    <<: *mongo
+    hostname: telemetry-db
+
+  telemetry:
+    image: toy/telemetry:dev
+    build:
+      context: .
+      args: { SERVICE: telemetry }
+    restart: unless-stopped
+    environment:
+      MONGO_URI: mongodb://telemetry-db:27017/?replicaSet=rs0
+      MONGO_DB: telemetry
+    depends_on:
+      <<: *service-deps
+      telemetry-db: { condition: service_healthy }
 
   # Load generator; runs inside the network so it can reach gameservers. Not started by `up`.
   # No depends_on: `compose run` would reconcile lb's dependencies and scale the gateways back to 1.

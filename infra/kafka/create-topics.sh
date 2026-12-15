@@ -28,5 +28,12 @@ create match.allocated 6
 create match.completed 6
 create gameserver.heartbeat 6 --config retention.ms=$HOUR_MS   # only the latest one matters
 
+# M3
+create profile.requests 6 --config retention.ms=$HOUR_MS
+create inventory.requests 6 --config retention.ms=$HOUR_MS
+create leaderboard.requests 6 --config retention.ms=$HOUR_MS
+create profile.updated 6 --config cleanup.policy=compact   # latest snapshot per player: projections replay it
+create inventory.changed 6
+
 echo "topics:"
 $KT --bootstrap-server "$BOOTSTRAP" --list

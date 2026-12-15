@@ -6,7 +6,7 @@
 //                              server_addr, join_token. Expires after kTicketTtlSeconds.
 //   mm:queue:<queue>     zset  searching ticket ids, scored by MMR
 //   mm:player:<player>   str   the player's searching ticket (one at a time)
-//   mm:mmr               hash  player -> MMR projection (fed by profile.updated from M3)
+//   mm:mmr, mm:mmr_rev   hash  player -> MMR, and the rev of the profile.updated it came from
 //   mm:lease:<queue>     str   which instance runs the matcher for that queue
 // Ticket status: searching -> matched -> ready, or searching -> cancelled | expired.
 
@@ -45,6 +45,8 @@ public:
 
     std::optional<Ticket> get(const std::string& ticket_id);
     int mmr_of(const std::string& player_id);
+    // profile.updated: keeps the projection, newest rev wins. False if stale.
+    bool apply_mmr(const std::string& player_id, int mmr, long long rev);
 
     // True if `owner` holds (or just took) the matcher lease for `queue`.
     bool hold_lease(const std::string& queue, const std::string& owner, int ttl_ms);

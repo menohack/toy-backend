@@ -7,7 +7,10 @@
 //   POST   /matchmaking/tickets  {queue}        -> matchmaking.ticket.create  (202 {ticket_id, status})
 //   GET    /matchmaking/tickets/{id}            -> matchmaking.ticket.get     (200 {status, server_addr?, join_token?})
 //   DELETE /matchmaking/tickets/{id}            -> matchmaking.ticket.cancel  (200 | 409 once matched)
-//   GET    /healthz                             -> 200 once this instance can receive replies, else 503
+//   GET    /profile                             -> profile.get      (200 {level, xp, mmr, wins, ...})
+//   GET    /inventory                           -> inventory.get    (200 {coins, items, ledger})
+//   GET    /leaderboards/{mmr|xp|wins}?limit=N  -> leaderboard.get  (200 {top, me?})
+//   GET    /healthz                            -> 200 once this instance can receive replies, else 503
 // Every route but signup, login and healthz needs "Authorization: Bearer <token>".
 //
 // Tokens are verified here, locally; services trust the player_id the gateway puts in a request.
@@ -169,6 +172,31 @@ int main() {
         forward(rpc, res, toy::topics::kMatchmakingRequests,
                 toy::Envelope::make("matchmaking.ticket.cancel", claims->player_id,
                                     {{"player_id", claims->player_id}, {"ticket_id", req.matches[1].str()}}));
+    });
+
+    // Read models, all keyed by player_id.
+    http.Get("/profile", [&](const httplib::Request& req, httplib::Response& res) {
+        auto claims = authed(req, res, secret);
+        if (!claims) return;
+        forward(rpc, res, toy::topics::kProfileRequests,
+                toy::Envelope::make("profile.get", claims->player_id, {{"player_id", claims->player_id}}));
+    });
+
+    http.Get("/inventory", [&](const httplib::Request& req, httplib::Response& res) {
+        auto claims = authed(req, res, secret);
+        if (!claims) return;
+        forward(rpc, res, toy::topics::kInventoryRequests,
+                toy::Envelope::make("inventory.get", claims->player_id, {{"player_id", claims->player_id}}));
+    });
+
+    http.Get(R"(/leaderboards/([a-z]+))", [&](const httplib::Request& req, httplib::Response& res) {
+        auto claims = authed(req, res, secret);
+        if (!claims) return;
+        int limit = 10;
+        if (req.has_param("limit")) limit = std::atoi(req.get_param_value("limit").c_str());
+        forward(rpc, res, toy::topics::kLeaderboardRequests,
+                toy::Envelope::make("leaderboard.get", claims->player_id,
+                                    {{"player_id", claims->player_id}, {"board", req.matches[1].str()}, {"limit", limit}}));
     });
 
     std::jthread server([&] {

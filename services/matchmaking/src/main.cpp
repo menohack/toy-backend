@@ -1,5 +1,6 @@
 // matchmaking (M2): a ticket pool per queue, and a matcher that groups tickets by MMR.
-//   consumes matchmaking.requests (ticket create/get/cancel), match.allocated   (group "matchmaking")
+//   consumes matchmaking.requests (ticket create/get/cancel), match.allocated,
+//            profile.updated (the MMR projection)                              (group "matchmaking")
 //   produces gateway.inbound (replies), match.formed (via the outbox)
 // Threads: outbox relay, consumer, matcher. The matcher for a queue runs on whichever instance holds
 // that queue's Redis lease; the form_match check-and-set keeps it safe if two briefly overlap.
@@ -55,6 +56,11 @@ public:
     void handle(const toy::kafka::InMessage& m) {
         auto e = toy::Envelope::parse(m.value);
         if (m.topic == topics::kMatchAllocated) return on_allocated(e);
+        if (m.topic == topics::kProfileUpdated) {
+            pool_.apply_mmr(e.payload.at("player_id").get<std::string>(), e.payload.at("mmr").get<int>(),
+                            e.payload.at("rev").get<long long>());
+            return;
+        }
         if (!e.reply_to) return toy::log::warn("dropping {} {}: no reply_to", e.type, e.event_id);
         auto player = e.payload.value("player_id", "");
         if (e.type == "matchmaking.ticket.create") {
@@ -168,8 +174,9 @@ int main() {
         toy::run_forever(st, "consumer", [&](std::stop_token st) {
             Service service(redis_uri, producer, queues);
             toy::kafka::Consumer consumer(brokers, "matchmaking", instance,
-                                          {topics::kMatchmakingRequests, topics::kMatchAllocated});
-            toy::log::info("consuming {}, {}", topics::kMatchmakingRequests, topics::kMatchAllocated);
+                                          {topics::kMatchmakingRequests, topics::kMatchAllocated, topics::kProfileUpdated});
+            toy::log::info("consuming {}, {}, {}", topics::kMatchmakingRequests, topics::kMatchAllocated,
+                           topics::kProfileUpdated);
             consumer.run(st, [&](const toy::kafka::InMessage& m) { service.handle(m); });
         });
     });

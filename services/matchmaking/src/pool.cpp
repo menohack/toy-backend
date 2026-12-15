@@ -91,7 +91,8 @@ for i = 6, #ARGV do
   redis.call('ZREM', 'mm:queue:' .. queue, ARGV[i])
   redis.call('HSET', tk, 'status', 'matched', 'match_id', match_id, 'matched_ms', now)
   if redis.call('GET', 'mm:player:' .. player) == ARGV[i] then redis.call('DEL', 'mm:player:' .. player) end
-  players[#players + 1] = {player_id = player, ticket_id = ARGV[i], mmr = tonumber(redis.call('HGET', tk, 'mmr'))}
+  players[#players + 1] = {player_id = player, ticket_id = ARGV[i], mmr = tonumber(redis.call('HGET', tk, 'mmr')),
+                           wait_ms = tonumber(now) - tonumber(redis.call('HGET', tk, 'created_ms'))}
 end
 publish(topic, envelope, {match_id = match_id, queue = queue, players = players})
 return 1
@@ -111,13 +112,17 @@ end
 return 1
 )lua");
 
-// Until profile publishes real MMR (M3): a stable pseudo-MMR in 800..1200 so matching has something
-// to sort on.
-int placeholder_mmr(const std::string& player_id) {
-    unsigned h = 2166136261u;
-    for (unsigned char c : player_id) h = (h ^ c) * 16777619u;
-    return 800 + static_cast<int>(h % 401);
-}
+// ARGV: player, mmr, rev. Applies a profile.updated snapshot only if it is newer than what we have:
+// idempotent and order-insensitive, so no inbox is needed.
+constexpr const char* kApplyMmr = R"lua(
+local have = tonumber(redis.call('HGET', 'mm:mmr_rev', ARGV[1]) or '0')
+if tonumber(ARGV[3]) <= have then return 0 end
+redis.call('HSET', 'mm:mmr_rev', ARGV[1], ARGV[3])
+redis.call('HSET', 'mm:mmr', ARGV[1], ARGV[2])
+return 1
+)lua";
+
+constexpr int kDefaultMmr = 1000;  // until the player's first profile.updated arrives
 
 std::string field(const std::unordered_map<std::string, std::string>& m, const char* k) {
     auto it = m.find(k);
@@ -158,7 +163,11 @@ std::optional<Ticket> Pool::get(const std::string& ticket_id) {
 
 int Pool::mmr_of(const std::string& player_id) {
     auto v = r_.hget("mm:mmr", player_id);
-    return v ? std::stoi(*v) : placeholder_mmr(player_id);
+    return v ? std::stoi(*v) : kDefaultMmr;
+}
+
+bool Pool::apply_mmr(const std::string& player_id, int mmr, long long rev) {
+    return eval(kApplyMmr, {player_id, std::to_string(mmr), std::to_string(rev)}) == 1;
 }
 
 bool Pool::hold_lease(const std::string& queue, const std::string& owner, int ttl_ms) {

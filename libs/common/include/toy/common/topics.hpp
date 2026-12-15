@@ -24,4 +24,14 @@ inline constexpr const char* kMatchCompleted = "match.completed";
 // gameserver -> director, every couple of seconds. Key = server_id. Short retention.
 inline constexpr const char* kGameserverHeartbeat = "gameserver.heartbeat";
 
+// gateway -> profile / inventory / leaderboard. Key = player_id.
+inline constexpr const char* kProfileRequests = "profile.requests";
+inline constexpr const char* kInventoryRequests = "inventory.requests";
+inline constexpr const char* kLeaderboardRequests = "leaderboard.requests";
+// profile -> leaderboard, matchmaking. Key = player_id. Compacted: the latest snapshot per player,
+// so projections rebuild by replaying it. Carries a per-player `rev` (see services/profile).
+inline constexpr const char* kProfileUpdated = "profile.updated";
+// inventory -> store (M4), telemetry. Key = player_id.
+inline constexpr const char* kInventoryChanged = "inventory.changed";
+
 }  // namespace toy::topics

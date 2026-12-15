@@ -1,6 +1,6 @@
 # Toy Game Backend — Design (North Star)
 
-Status: draft v0.4 · Owner: James · Living doc, update as decisions change.
+Status: draft v0.5 · Owner: James · Living doc, update as decisions change.
 
 ## Goal
 
@@ -42,15 +42,15 @@ and which to buy. See [Interview map](#interview-map).
 |---|---|---|---|---|
 | **gateway** | Client entry point over HTTP + JSON. Checks tokens, publishes each call as a Kafka request, and holds the HTTP request open until the reply arrives or a timeout returns `504`. | — (stateless) | `gateway.inbound` | `*.requests` |
 | **account** | Signup and login; issues signed tokens. | **Postgres:** accounts, credentials | `account.requests` | `account.created`, replies |
-| **profile** | Player profile, level/XP, MMR. | **MongoDB:** one document per player | `profile.requests`, `account.created`, `match.completed` | `profile.updated`, replies |
-| **inventory** | Wallet (soft currency) and items, with an append-only ledger. | **Postgres:** wallets, items, ledger | `inventory.commands`, `account.created`, `match.completed` | `inventory.changed` |
+| **profile** | Player profile: level/XP, MMR (multiplayer Elo, zero-sum), win/loss record. | **MongoDB:** one document per player, with a `rev` bumped on every change | `profile.requests`, `account.created`, `match.completed` | `profile.updated` (full snapshot + `rev`, compacted), replies |
+| **inventory** | Wallet (soft currency) and items, with an append-only ledger. Starter coins on signup, rewards per match. | **Postgres:** wallets, items, ledger (unique per player + reason + ref) | `inventory.requests`, `inventory.commands` *(M4)*, `account.created`, `match.completed` | `inventory.changed`, replies |
 | **store** | Catalog and purchase orders. | **Postgres:** catalog, orders | `store.requests`, `inventory.changed` | `inventory.commands`, `store.order.completed` |
 | **matchmaking** | Holds the ticket queue and groups players into matches by MMR. One instance runs the matcher per queue (a Redis lease); the others stand by. | **Redis:** ticket hashes (expire by TTL), a ZSET per queue scored by MMR, one searching ticket per player, MMR projection (a hash) | `matchmaking.requests`, `profile.updated` *(M3)*, `match.allocated` | `match.formed`, replies (ticket status, with the server address and join token once ready) |
 | **director** | Match lifecycle: assigns a game server to each match, issues a join token per player, and tracks server health. Parks matches in a FIFO when every server is full. | **Redis:** a ZSET of servers scored by last heartbeat (stale = dead), a hash per server (address, capacity, slots in use), match hashes, the pending FIFO | `match.formed`, `gameserver.heartbeat` (every instance reads all), `match.completed` | `match.allocated` |
 | **gameserver** | Fake simulation. Clients connect over UDP and present a join token, the server "plays" the match for a few seconds, then reports the result. | — (in-memory) | `match.allocated` (every instance reads all, keeps its own) | `gameserver.heartbeat` (UDP address, capacity, boot id), `match.completed` — both produced directly |
-| **leaderboard** | Ranked views of players. | **Redis:** a ZSET per board | `profile.updated`, `leaderboard.requests` | replies |
+| **leaderboard** | Ranked views of players: boards `mmr`, `xp` and `wins`. | **Redis:** a ZSET per board, names, each player's applied `rev` | `profile.updated`, `leaderboard.requests` | replies |
 | **liveops** | Remote config, feature flags and timed events (for example a double-XP weekend, a store sale, closing a queue). | **MongoDB:** config and event documents | `liveops.requests` (admin) | `liveops.config` (compacted) |
-| **telemetry** | Reads every topic and rolls the events up into KPIs: CCU, matches per minute, queue time p50/p95, revenue. MongoDB stands in for a data warehouse. | **MongoDB:** time-series collection of raw events, KPI rollups | `*` (regex subscription, its own consumer group) | — |
+| **telemetry** | Reads every *fact* topic and rolls the events up into per-minute KPIs: signups, matches per queue, queue wait p50/p95, coins granted (revenue in M4). MongoDB stands in for a data warehouse. | **MongoDB:** raw events (`_id` = `event_id`, TTL 7 days), `kpi_minute` rollups | a regex over the fact topics (never requests or replies: they carry passwords and tokens) | — |
 | **botclient** *(tool)* | Load generator: simulated players that sign up, queue, play and buy. | — | — (HTTP to gateway, UDP to gameserver) | — |
 
 `liveops.config` is a compacted topic. Profile (XP multiplier), store (prices) and matchmaking (which
@@ -85,7 +85,8 @@ exposure.)*
 **Redis must be rebuildable.** With AOF and `appendfsync everysec`, Redis can lose about a second of
 writes. Every Redis-backed service must therefore recover from Kafka:
 - **leaderboard and the MMR projection:** replay `profile.updated` from offset 0. That topic is
-  compacted by `player_id`.
+  compacted by `player_id`. Measured in M3: after wiping leaderboard's Redis and resetting its offsets,
+  it rebuilt 4,100 players in about 19s and matched profile exactly.
 - **matchmaking:** lost tickets are dropped, and those players queue again.
 - **director:** the server list rebuilds itself from heartbeats within one interval. Active matches
   would be rebuilt from the `match.*` topics *(not built yet)*.
@@ -127,6 +128,7 @@ flowchart LR
 
     gw -- account.requests --> acc
     gw -- profile.requests --> prof
+    gw -- inventory.requests --> inv
     gw -- store.requests --> store
     gw -- matchmaking.requests --> mm
     gw -- leaderboard.requests --> lb
@@ -184,6 +186,15 @@ flowchart LR
   - directors each read every heartbeat, so one director dying can't stall liveness (see M2).
 
   A broadcast consumer only becomes ready, and advertises itself, once its partitions are assigned.
+- **Projections are version-gated, not ordered.** Several outbox relays can publish one entity's
+  events out of order, and a crashed relay republishes. So a snapshot event carries the entity's
+  `rev`, and a projection applies it only if it is newer than what it holds. The check is
+  idempotent and order-insensitive at once, so leaderboard and matchmaking's MMR projection need no
+  inbox. It works because the events are full snapshots, not deltas. Deltas (inventory's ledger,
+  telemetry's `$inc`) go through an inbox instead.
+- **Events from different topics have no order.** A player's `match.completed` can be handled before
+  their `account.created`, so profile and inventory upsert: whichever arrives first creates the
+  record.
 - **Never block a consumer on a resource.** A handler that can't proceed (no free gameserver) parks
   the work in its store and returns. Retrying in place would hold back every later message on that
   consumer, including the one that frees the resource (M2's deadlock).
@@ -273,6 +284,8 @@ docker compose up -d --scale gateway=3 --scale account=2 \
 docker compose logs -f account                                # a service's logs
 sh scripts/m1-check.sh                                        # signup/login/me + burst, via the LB
 sh scripts/m2-check.sh [bots]                                 # ticket API + full match loop
+sh scripts/m3-check.sh [bots]                                 # read APIs, projections agree, ledgers balance
+sh scripts/kpis.sh [minutes]                                  # telemetry's per-minute KPIs
 docker compose run --rm --build botclient --bots 200          # simulated players (inside the network)
 docker compose --profile echo up -d --build                   # M0 echo services (off by default)
 sh scripts/m0-check.sh                                        # outbox→Kafka→inbox, exactly once
@@ -358,7 +371,35 @@ tools/botclient/    # simulated players: HTTP to the gateway, UDP to gameservers
       overlap during a handoff.
     - **`compose run` reconciles dependencies.** botclient depending on `lb` scaled the gateways back
       to 1. It has no `depends_on` now.
-- **M3 Consumers:** profile, inventory, leaderboard and telemetry, all reacting to events.
+- **M3 Consumers ✅** profile, inventory, leaderboard and telemetry, all reacting to events.
+  - *How:* `account.created` creates a profile (MMR 1000) and a wallet (500 coins).
+    `match.completed` applies XP, Elo MMR and coins (win 100, loss 30, a trophy for a win).
+    `profile.updated` feeds leaderboard and matchmaking's MMR, which replaces M2's placeholder.
+    New routes: `GET /profile`, `/inventory` and `/leaderboards/{mmr|xp|wins}`. Each bot now waits
+    until its profile and inventory show its match. `scripts/m3-check.sh` also checks that every
+    projection equals profile, every wallet equals its ledger, and telemetry has every match.
+  - *Result:*
+    - **Backfill for free.** New consumer groups start at `earliest`, so on first start profile and
+      inventory built 3,800 players from M1/M2's retained events, and matchmaking projected every MMR.
+    - **Read-your-writes lag:** a match's result reached both profile and inventory in p50 0.07s.
+    - **Chaos:** I killed profile and inventory mid-run with 200 bots. All 200 still converged, though
+      p95 lag rose to 12.7s, about the 10s consumer session timeout. Projections still matched, every
+      wallet balanced, and MMR stayed zero-sum.
+    - **The `rev` gate at work.** The killed Mongo relay republished 38 `profile.updated` messages,
+      and the gate dropped them all. I saw no reorders, and every player's last message in the log is
+      their newest, so compaction keeps the right one.
+  - *Learned:*
+    - **Snapshots + `rev` beat ordering.** A projection that applies only newer snapshots needs no
+      inbox, no ordered relay and no single consumer.
+    - **Derived events are timestamped when they're derived.** The backfill put 1.9M "coins granted"
+      into the minute inventory replayed history, not the minutes the matches were played. KPIs
+      should bucket by the *causing* event's time (or carry it), as a warehouse would.
+    - **A stale image ran silently.** A failed multi-service `compose build` exported some images
+      and not others, so matchmaking kept running M2 code. That showed up only as wrong data. Fix in
+      a real pipeline: tag images by git SHA and log the version at startup.
+    - **Replay speed is the commit rate.** Rebuilding the leaderboard ran at about 300 messages/s,
+      because the consumer commits synchronously after every message. Batching commits (or async
+      commits) is the obvious lever.
 - **M4 Economy and live ops:** the store purchase saga, plus liveops config (e.g. a double-XP event).
 - **M5 Break it:** run with `--scale`, kill instances mid-flow, watch consumer rebalances, replay topics,
   and measure end-to-end latency with botclient.
@@ -383,7 +424,7 @@ tools/botclient/    # simulated players: HTTP to the gateway, UDP to gameservers
 | Matchmaking | matchmaking: a matcher per queue behind a Redis lease, check-and-set to form matches, MMR window that widens with wait time, MMR projection | Buy first, build once custom rules matter |
 | Player data / persistence | One store per service: Postgres for money and identity, MongoDB for player documents, Redis for short-lived state that can be rebuilt; outbox/inbox; projections | Buy IAM and cloud save; build the game-specific data |
 | Live ops | liveops + compacted `liveops.config` | Build; it's cheap and tied to the game design |
-| Telemetry | telemetry tap → KPIs | Pipe events to a warehouse; build dashboards only |
+| Telemetry | telemetry taps the fact topics → raw events + per-minute KPIs; never requests (credentials) | Pipe events to a warehouse; build dashboards only |
 | Cost and scaling | `--scale`, partitions as the ceiling, stateless gateway | — |
 | Release pipeline | Section above | Buy CI; build the deploy scripts |
 
@@ -428,8 +469,14 @@ The first hire beyond that is an SRE/devops engineer, once there are real player
   published out of order. Each claim method splits work by record, not by key: `SKIP LOCKED`, the
   Mongo leases, and the Redis stream consumer group. Options: one active relay per service (a leader
   lease), or relays that each own a hash range of keys. M2 avoided the problem: each match emits
-  one event per topic, and replies go to a waiting caller. Profile's `profile.updated` stream (M3)
-  will need ordering.
+  one event per topic, and replies go to a waiting caller. M3 answered it for snapshots: consumers
+  gate on `rev`. One hole remains. If a reorder leaves an *older* snapshot last in the log,
+  compaction keeps that one, and a replay restores stale data. That didn't happen in M3's chaos
+  run. Closing it for good needs an ordered relay (one per key range).
+- Consumer throughput: every consumer commits synchronously per message, about 300 messages/s
+  when replaying. Should handlers batch (a transaction per poll batch) and commit asynchronously?
+- CCU isn't measured yet. Should it come from director (players in allocated matches) or from
+  gameserver heartbeats (each reports its players)?
 - Do we need ordered, exactly-once handling anywhere, or is idempotent at-least-once enough everywhere?
 - Schema evolution: is `version` in the envelope enough, or do we use protobuf with a schema registry?
 - Language: this repo uses C++ because it's quickest for me, but my prep notes lean toward Rust or Go for a

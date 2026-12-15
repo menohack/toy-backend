@@ -1,5 +1,6 @@
 // botclient: simulated players. Each bot signs up, queues, polls its ticket until a server is
-// assigned, joins the gameserver over UDP, and waits for the result. Runs inside the compose network
+// assigned, joins the gameserver over UDP, waits for the result, then polls its profile and
+// inventory until they show the match (XP/MMR, coins). Runs inside the compose network
 // (gameservers advertise container addresses):
 //   docker compose run --rm botclient --bots 40 --queue mix
 // Prints a summary, one "match <id> <queue> <players>" line per match, and exits non-zero if any bot
@@ -42,7 +43,7 @@ struct Options {
 struct Outcome {
     std::string stage = "ok";  // where it failed, or "ok"
     std::string detail, queue, match_id, result, server;
-    double queue_s = 0, play_s = 0;
+    double queue_s = 0, play_s = 0, settle_s = 0;
     int retries = 0;  // ticket creates repeated after a timeout
 };
 
@@ -152,6 +153,40 @@ Outcome run_bot(const Options& o, const std::string& run, int i) {
     }
     close(fd);
     out.play_s = secs(Clock::now() - joined_at);
+
+    // 5. Eventual consistency: poll profile and inventory until both reflect the match. A fresh bot
+    // has played exactly one match, so the expected values are known.
+    auto result_at = Clock::now();
+    bool win = out.result == "win";
+    long long want_coins = 500 + (win ? 100 : out.result == "loss" ? 30 : 0);
+    bool profile_ok = false, inventory_ok = false;
+    std::string last;
+    while (!(profile_ok && inventory_ok)) {
+        if (Clock::now() > deadline) return fail("settle", "profile/inventory never caught up: " + last);
+        if (!profile_ok) {
+            res = http.Get("/profile", auth);
+            if (res && res->status == 200) {
+                auto p = json::parse(res->body);
+                last = res->body;
+                if (p.value("matches", 0) == 1) {
+                    if (p.value("wins", 0) != (win ? 1 : 0)) return fail("settle", "wrong record: " + res->body);
+                    profile_ok = true;
+                }
+            }
+        }
+        if (!inventory_ok) {
+            res = http.Get("/inventory", auth);
+            if (res && res->status == 200) {
+                auto inv = json::parse(res->body);
+                last = res->body;
+                auto coins = inv.value("coins", 0LL);
+                if (coins == want_coins) inventory_ok = true;
+                else if (coins > want_coins) return fail("settle", "paid twice? " + res->body);
+            }
+        }
+        if (!(profile_ok && inventory_ok)) std::this_thread::sleep_for(200ms);
+    }
+    out.settle_s = secs(Clock::now() - result_at);
     return out;
 }
 
@@ -180,6 +215,8 @@ int main(int argc, char** argv) {
     char run[7];
     std::snprintf(run, sizeof run, "%06x", std::random_device{}() & 0xffffff);
     std::printf("botclient run %s: %d bots, queue %s, via %s\n", run, o.bots, o.queue.c_str(), o.url.c_str());
+    if (o.queue == "mix" && o.bots % 8 != 0)  // half duel (2), half brawl (4)
+        std::printf("warning: with --queue mix use a multiple of 8 bots, or some can never fill a match\n");
     std::fflush(stdout);
 
     std::vector<Outcome> outcomes(o.bots);
@@ -191,7 +228,7 @@ int main(int argc, char** argv) {
     auto took = secs(Clock::now() - started);
 
     std::map<std::string, int> stages;
-    std::vector<double> queue_s, play_s;
+    std::vector<double> queue_s, play_s, settle_s;
     std::map<std::string, std::vector<const Outcome*>> matches;
     for (auto& r : outcomes) {
         stages[r.stage]++;
@@ -201,6 +238,7 @@ int main(int argc, char** argv) {
         }
         queue_s.push_back(r.queue_s);
         play_s.push_back(r.play_s);
+        settle_s.push_back(r.settle_s);
         matches[r.match_id].push_back(&r);
     }
 
@@ -228,6 +266,8 @@ int main(int argc, char** argv) {
     std::printf("ticket creates retried after a timeout: %d\n", retries);
     std::printf("queue time s: p50 %.2f  p95 %.2f  max %.2f\n", pct(queue_s, 0.5), pct(queue_s, 0.95), pct(queue_s, 1));
     std::printf("join->result s: p50 %.2f  p95 %.2f\n", pct(play_s, 0.5), pct(play_s, 0.95));
+    std::printf("result->profile+inventory s: p50 %.2f  p95 %.2f  max %.2f\n", pct(settle_s, 0.5),
+                pct(settle_s, 0.95), pct(settle_s, 1));
     bool ok = stages["ok"] == o.bots && bad == 0;
     std::printf("%s\n", ok ? "OK" : "FAIL");
     return ok ? 0 : 1;
