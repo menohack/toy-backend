@@ -35,5 +35,12 @@ create leaderboard.requests 6 --config retention.ms=$HOUR_MS
 create profile.updated 6 --config cleanup.policy=compact   # latest snapshot per player: projections replay it
 create inventory.changed 6
 
+# M4
+create store.requests 6 --config retention.ms=$HOUR_MS
+create liveops.requests 6 --config retention.ms=$HOUR_MS
+create inventory.commands 6
+create store.order.completed 6
+create liveops.config 1 --config cleanup.policy=compact   # tiny; one partition = one total order
+
 echo "topics:"
 $KT --bootstrap-server "$BOOTSTRAP" --list

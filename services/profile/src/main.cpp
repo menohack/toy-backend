@@ -1,5 +1,5 @@
 // profile (M3): one document per player: level, XP, MMR, win/loss record.
-//   consumes account.created (creates the profile), match.completed (XP + MMR),
+//   consumes account.created (creates the profile), match.completed (XP + MMR; liveops xp_multiplier),
 //            profile.requests (profile.get)                         (group "profile")
 //   produces profile.updated (via the outbox; a full snapshot with a per-player `rev`), replies
 //
@@ -26,6 +26,7 @@
 
 #include "rating.hpp"
 #include "toy/common/config.hpp"
+#include "toy/common/live_config.hpp"
 #include "toy/common/log.hpp"
 #include "toy/common/topics.hpp"
 #include "toy/store/mongo.hpp"
@@ -52,8 +53,9 @@ json snapshot(const json& p) {
 
 class Service {
 public:
-    Service(const std::string& uri, const std::string& db, toy::kafka::Producer& producer)
-        : client_{mongocxx::uri{uri}}, db_{client_[db]}, producer_(producer) {
+    Service(const std::string& uri, const std::string& db, toy::kafka::Producer& producer,
+            const toy::LiveConfig& config)
+        : client_{mongocxx::uri{uri}}, db_{client_[db]}, producer_(producer), config_(config) {
         toy::mongo::ensure_collections(db_, {"profiles"});
     }
 
@@ -95,12 +97,14 @@ private:
                 players.push_back(std::move(doc));
             }
             auto deltas = profile::mmr_deltas(mmr, won);
+            auto multiplier = config_.number("xp_multiplier", 1.0);
             for (std::size_t i = 0; i < players.size(); ++i) {
                 auto& p = players[i];
                 auto result = p["_result"].get<std::string>();
                 p.erase("_result");
                 p["mmr"] = mmr[i] + deltas[i];
-                p["xp"] = p["xp"].get<int>() + profile::xp_for(result);
+                // The multiplier in force when the result is *processed* (see DESIGN.md, M4).
+                p["xp"] = p["xp"].get<int>() + static_cast<int>(profile::xp_for(result) * multiplier);
                 p["level"] = 1 + p["xp"].get<int>() / profile::kXpPerLevel;
                 p["matches"] = p["matches"].get<int>() + 1;
                 auto record = result == "win" ? "wins" : "losses";
@@ -147,6 +151,7 @@ private:
     mongocxx::client client_;
     mongocxx::database db_;
     toy::kafka::Producer& producer_;
+    const toy::LiveConfig& config_;
 };
 
 }  // namespace
@@ -166,8 +171,12 @@ int main() {
     toy::mongo::init();
 
     toy::kafka::Producer producer(brokers, instance);
+    toy::LiveConfig config;
 
     std::vector<std::jthread> workers;
+    workers.emplace_back([&](std::stop_token st) {
+        toy::run_forever(st, "liveops", [&](std::stop_token st) { config.run(st, brokers, "profile", instance); });
+    });
     workers.emplace_back([&](std::stop_token st) {
         toy::run_forever(st, "relay", [&](std::stop_token st) {
             toy::mongo::run_outbox_relay(st, mongo_uri, mongo_db, producer, instance);
@@ -175,7 +184,7 @@ int main() {
     });
     workers.emplace_back([&](std::stop_token st) {
         toy::run_forever(st, "consumer", [&](std::stop_token st) {
-            Service service(mongo_uri, mongo_db, producer);
+            Service service(mongo_uri, mongo_db, producer, config);
             toy::kafka::Consumer consumer(brokers, "profile", instance,
                                           {topics::kAccountCreated, topics::kMatchCompleted, topics::kProfileRequests});
             toy::log::info("consuming {}, {}, {}", topics::kAccountCreated, topics::kMatchCompleted,

@@ -1,6 +1,6 @@
 # Toy Game Backend — Design (North Star)
 
-Status: draft v0.5 · Owner: James · Living doc, update as decisions change.
+Status: draft v0.6 · Owner: James · Living doc, update as decisions change.
 
 ## Goal
 
@@ -43,18 +43,20 @@ and which to buy. See [Interview map](#interview-map).
 | **gateway** | Client entry point over HTTP + JSON. Checks tokens, publishes each call as a Kafka request, and holds the HTTP request open until the reply arrives or a timeout returns `504`. | — (stateless) | `gateway.inbound` | `*.requests` |
 | **account** | Signup and login; issues signed tokens. | **Postgres:** accounts, credentials | `account.requests` | `account.created`, replies |
 | **profile** | Player profile: level/XP, MMR (multiplayer Elo, zero-sum), win/loss record. | **MongoDB:** one document per player, with a `rev` bumped on every change | `profile.requests`, `account.created`, `match.completed` | `profile.updated` (full snapshot + `rev`, compacted), replies |
-| **inventory** | Wallet (soft currency) and items, with an append-only ledger. Starter coins on signup, rewards per match. | **Postgres:** wallets, items, ledger (unique per player + reason + ref) | `inventory.requests`, `inventory.commands` *(M4)*, `account.created`, `match.completed` | `inventory.changed`, replies |
-| **store** | Catalog and purchase orders. | **Postgres:** catalog, orders | `store.requests`, `inventory.changed` | `inventory.commands`, `store.order.completed` |
+| **inventory** | Wallet (soft currency) and items, with an append-only ledger. Starter coins on signup, rewards per match, debits for purchases. | **Postgres:** wallets, items, ledger (unique per player + reason + ref) | `inventory.requests`, `inventory.commands` (purchases, idempotent on `order_id`), `account.created`, `match.completed` | `inventory.changed`, replies |
+| **store** | Catalog and purchase orders; runs the purchase saga. Prices follow the live sale. | **Postgres:** catalog, orders (unique per player + `Idempotency-Key`) | `store.requests`, `inventory.changed`, `liveops.config` | `inventory.commands`, `store.order.completed`, replies |
 | **matchmaking** | Holds the ticket queue and groups players into matches by MMR. One instance runs the matcher per queue (a Redis lease); the others stand by. | **Redis:** ticket hashes (expire by TTL), a ZSET per queue scored by MMR, one searching ticket per player, MMR projection (a hash) | `matchmaking.requests`, `profile.updated` *(M3)*, `match.allocated` | `match.formed`, replies (ticket status, with the server address and join token once ready) |
 | **director** | Match lifecycle: assigns a game server to each match, issues a join token per player, and tracks server health. Parks matches in a FIFO when every server is full. | **Redis:** a ZSET of servers scored by last heartbeat (stale = dead), a hash per server (address, capacity, slots in use), match hashes, the pending FIFO | `match.formed`, `gameserver.heartbeat` (every instance reads all), `match.completed` | `match.allocated` |
 | **gameserver** | Fake simulation. Clients connect over UDP and present a join token, the server "plays" the match for a few seconds, then reports the result. | — (in-memory) | `match.allocated` (every instance reads all, keeps its own) | `gameserver.heartbeat` (UDP address, capacity, boot id), `match.completed` — both produced directly |
 | **leaderboard** | Ranked views of players: boards `mmr`, `xp` and `wins`. | **Redis:** a ZSET per board, names, each player's applied `rev` | `profile.updated`, `leaderboard.requests` | replies |
-| **liveops** | Remote config, feature flags and timed events (for example a double-XP weekend, a store sale, closing a queue). | **MongoDB:** config and event documents | `liveops.requests` (admin) | `liveops.config` (compacted) |
-| **telemetry** | Reads every *fact* topic and rolls the events up into per-minute KPIs: signups, matches per queue, queue wait p50/p95, coins granted (revenue in M4). MongoDB stands in for a data warehouse. | **MongoDB:** raw events (`_id` = `event_id`, TTL 7 days), `kpi_minute` rollups | a regex over the fact topics (never requests or replies: they carry passwords and tokens) | — |
+| **liveops** | Remote config and timed events: `xp_multiplier`, `store.discount_pct`, `queues.closed`, each optionally with an `until`. Validates keys and values. | **MongoDB:** one document per key, with a `rev` | `liveops.requests` (admin sets, player gets) | `liveops.config` (compacted, 1 partition), replies |
+| **telemetry** | Reads every *fact* topic and rolls the events up into per-minute KPIs: signups, matches per queue, queue wait p50/p95, coins granted, orders and coins spent. MongoDB stands in for a data warehouse. | **MongoDB:** raw events (`_id` = `event_id`, TTL 7 days), `kpi_minute` rollups | a regex over the fact topics (never requests or replies: they carry passwords and tokens) | — |
 | **botclient** *(tool)* | Load generator: simulated players that sign up, queue, play and buy. | — | — (HTTP to gateway, UDP to gameserver) | — |
 
 `liveops.config` is a compacted topic. Profile (XP multiplier), store (prices) and matchmaking (which
-queues are open) each read it from the beginning on startup and keep the latest values in memory.
+queues are open) each read it from the beginning on startup and keep the latest values in memory
+(`toy::LiveConfig`, a broadcast consumer per instance). An entry with `until` stops applying at that
+time by itself, so a timed event needs no second publish to end it.
 
 Later, if time allows: `social` (friends/party), `presence`, and a push channel (long-poll, SSE or
 WebSocket, plus a `notifier` service) if polling load becomes the bottleneck.
@@ -132,6 +134,7 @@ flowchart LR
     gw -- store.requests --> store
     gw -- matchmaking.requests --> mm
     gw -- leaderboard.requests --> lb
+    gw -- liveops.requests --> lo
 
     acc -- account.created --> prof
     acc -- account.created --> inv
@@ -154,7 +157,7 @@ flowchart LR
     lo -- liveops.config --> store
     lo -- liveops.config --> mm
 
-    acc & prof & store & mm & dir & lb & inv -.->|"gateway.inbound (replies)"| gw
+    acc & prof & store & mm & dir & lb & inv & lo -.->|"gateway.inbound (replies)"| gw
     core -.-> tel
 ```
 
@@ -245,7 +248,10 @@ flowchart LR
    the order as PENDING and sends `inventory.commands{debit+grant, order_id}`. Inventory applies it in
    one transaction, idempotent on `order_id`, and publishes
    `inventory.changed{order_id, ok|insufficient_funds}`. Store marks the order COMPLETE or FAILED. The
-   client polls `GET /store/orders/{id}`. *A saga in miniature.*
+   client polls `GET /store/orders/{id}`. *A saga in miniature.* Every step is one local transaction
+   plus an outboxed message, so no step can fail halfway and nothing ever needs compensating: the saga
+   can only wait. The client sends an `Idempotency-Key`, so retrying a timed-out `POST` returns the
+   first order instead of buying twice.
 4. **Failure: a gameserver dies.** The clients' UDP traffic stops. Director notices the missing
    heartbeats (6s), drops the server and marks its matches `lost`. A restarted server is spotted by its
    new boot id. *Not built yet:* publishing `match.aborted`, so matchmaking can mark the tickets and
@@ -280,11 +286,15 @@ flowchart LR
 ```
 docker compose up -d --build                                  # the game backend, on :8000
 docker compose up -d --scale gateway=3 --scale account=2 \
-    --scale matchmaking=2 --scale director=2 --scale gameserver=3   # more instances
+    --scale matchmaking=2 --scale director=2 --scale gameserver=3 \
+    --scale profile=2 --scale inventory=2 --scale leaderboard=2 --scale store=2   # more instances
 docker compose logs -f account                                # a service's logs
 sh scripts/m1-check.sh                                        # signup/login/me + burst, via the LB
 sh scripts/m2-check.sh [bots]                                 # ticket API + full match loop
 sh scripts/m3-check.sh [bots]                                 # read APIs, projections agree, ledgers balance
+sh scripts/m4-check.sh [bots]                                 # purchases, live ops, money adds up across services
+curl -X PUT localhost:8000/admin/liveops/xp_multiplier -H "X-Admin-Key: dev-admin-key" \
+     -d '{"value": 2, "until": "2026-12-31T23:59:59Z"}'   # start a double-XP event
 sh scripts/kpis.sh [minutes]                                  # telemetry's per-minute KPIs
 docker compose run --rm --build botclient --bots 200          # simulated players (inside the network)
 docker compose --profile echo up -d --build                   # M0 echo services (off by default)
@@ -400,7 +410,42 @@ tools/botclient/    # simulated players: HTTP to the gateway, UDP to gameservers
     - **Replay speed is the commit rate.** Rebuilding the leaderboard ran at about 300 messages/s,
       because the consumer commits synchronously after every message. Batching commits (or async
       commits) is the obvious lever.
-- **M4 Economy and live ops:** the store purchase saga, plus liveops config (e.g. a double-XP event).
+- **M4 Economy and live ops ✅** the store purchase saga, plus liveops config.
+  - *How:* store (Postgres) writes a PENDING order and outboxes `inventory.commands` in one
+    transaction. Inventory debits and grants under `SELECT … FOR UPDATE`, or refuses, and publishes
+    the outcome on `inventory.changed`. Store moves the order out of PENDING exactly once. Liveops
+    (MongoDB) validates and stores config, then publishes it to the compacted, single-partition
+    `liveops.config`. Every instance of profile, store and matchmaking follows that topic.
+    Admins use `PUT /admin/liveops/{key}` with an `X-Admin-Key` header. Each bot now also buys a sword
+    (must complete) and a gold skin (must fail). `scripts/m4-check.sh` also tests a sale that ends on
+    its own, a closed queue, and a double-XP run. It then checks that store's completed orders match
+    inventory's purchase ledger row for row.
+  - *Result:*
+    - **Purchases are fast:** an order settles in p50 0.2s.
+    - **Config is live:** every store instance applied a sale in under a second. The sale ended at
+      its `until` with no second publish.
+    - **Chaos:** I killed store-1 and inventory-1 while 200 bots were shopping. All 200 bots
+      succeeded. 957 completed orders matched 957 ledger rows, no order was left PENDING, and no
+      wallet was out of balance.
+    - **Retries:** the stalled partitions made 9 order creates time out. The bots retried them with the
+      same `Idempotency-Key`, and none became a second purchase.
+  - *Learned:*
+    - **A 504 doesn't mean it failed.** The timed-out request is still in Kafka and will run. Before
+      idempotency keys, a retry made a second order, and `m4-check` caught the shield bought twice.
+      The inbox can't help, because a retry is a new request with a new `event_id`. Only a key from
+      the client ties the two together.
+    - **A saga with no compensation.** Inventory's refusal and store's FAILED are ordinary outcomes,
+      not rollbacks. Store never writes an order that inventory has to undo, because the only step
+      that can say no (the balance check) runs first, and the debit happens in the same transaction.
+      This holds while one service decides; a second check in another service (say, a stock limit)
+      would bring compensation back.
+    - **Prices are fixed when the order is placed.** The sale price is in the order and the command,
+      so ending a sale mid-saga can't change what a player pays. XP is the opposite: the multiplier
+      in force when profile *processes* the match applies. A backlog after a double-XP event ends
+      would pay normal XP. The fix is to put the multiplier on `match.completed` (director reads
+      the config) or compare it to the match's time.
+    - **The stale-image problem came back.** One failed service in a multi-service `compose build`
+      left the gateway image old, and the symptom was again only wrong data.
 - **M5 Break it:** run with `--scale`, kill instances mid-flow, watch consumer rebalances, replay topics,
   and measure end-to-end latency with botclient.
 - **M6 Talk track:** redraw the whole design from memory in 20 minutes, including staffing and
@@ -437,8 +482,13 @@ The first hire beyond that is an SRE/devops engineer, once there are real player
 
 ## Open questions
 
-- Client retries after a timeout: should we take an `Idempotency-Key` header, use it as the request's
-  `event_id`, and store each reply so a retry gets the original answer instead of a `409`?
+- Client retries after a timeout: M4 answered this for purchases. Store keeps the client's
+  `Idempotency-Key` on the order and answers a retry with the first order. Should the gateway do this
+  generically for every `POST`, with a reply cache keyed by player and key?
+- Admin auth is one shared key. Production needs SSO, roles, and an audit trail for config changes
+  (liveops already records `updated_by`). Should config changes go through review, like a deploy?
+- A just-started instance runs on default config until it has replayed `liveops.config`. Should
+  readiness wait for the replay to reach the topic's end offset?
 - Faster restarts: static group membership (`group.instance.id`) would let a restarted instance
   take its partitions back without a rebalance. That needs a stable id per replica, which Compose
   `--scale` doesn't provide.

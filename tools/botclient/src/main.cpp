@@ -1,6 +1,7 @@
 // botclient: simulated players. Each bot signs up, queues, polls its ticket until a server is
 // assigned, joins the gameserver over UDP, waits for the result, then polls its profile and
-// inventory until they show the match (XP/MMR, coins). Runs inside the compose network
+// inventory until they show the match (XP/MMR, coins), then buys a sword (must succeed) and a gold
+// skin (must fail: not enough coins left). Runs inside the compose network
 // (gameservers advertise container addresses):
 //   docker compose run --rm botclient --bots 40 --queue mix
 // Prints a summary, one "match <id> <queue> <players>" line per match, and exits non-zero if any bot
@@ -38,13 +39,17 @@ struct Options {
     int bots = 20;
     std::string queue = "mix";  // duel | brawl | mix (alternates)
     int timeout_s = 90;
+    bool shop = true;            // buy after the match (--shop 0 to skip)
+    double xp_multiplier = 0;    // if set, check the profile got base XP x this (a double-XP event)
 };
 
 struct Outcome {
     std::string stage = "ok";  // where it failed, or "ok"
     std::string detail, queue, match_id, result, server;
     double queue_s = 0, play_s = 0, settle_s = 0;
-    int retries = 0;  // ticket creates repeated after a timeout
+    std::vector<double> order_s;  // order placed -> COMPLETE/FAILED
+    int retries = 0;        // ticket creates repeated after a timeout
+    int order_retries = 0;  // order creates repeated after a timeout (same Idempotency-Key)
 };
 
 const std::map<std::string, int> kQueueSize{{"duel", 2}, {"brawl", 4}};
@@ -187,6 +192,77 @@ Outcome run_bot(const Options& o, const std::string& run, int i) {
         if (!(profile_ok && inventory_ok)) std::this_thread::sleep_for(200ms);
     }
     out.settle_s = secs(Clock::now() - result_at);
+    // Reads are always safe to retry: a 504 means a consumer was stalled (e.g. a rebalance), not that
+    // the request failed for good.
+    auto get = [&](const std::string& path) {
+        httplib::Result r;
+        for (int attempt = 0; attempt < 4; ++attempt) {
+            if (attempt) std::this_thread::sleep_for(1s);
+            r = http.Get(path, auth);
+            if (r && r->status != 504) break;
+        }
+        return r;
+    };
+    if (o.xp_multiplier > 0) {
+        long long want_xp = static_cast<long long>((win ? 100 : 40) * o.xp_multiplier);
+        auto p = json::parse(get("/profile")->body);
+        if (p.value("xp", 0LL) != want_xp)
+            return fail("settle", "xp " + std::to_string(p.value("xp", 0LL)) + ", want " + std::to_string(want_xp));
+    }
+    if (!o.shop) return out;
+
+    // 6. Shop: the purchase saga, both outcomes. A sword is affordable after one match; the gold skin
+    // isn't with what's left, so it must fail with nothing charged.
+    res = get("/store/catalog");
+    if (!res || res->status != 200) return fail("shop", "catalog " + (res ? std::to_string(res->status) : "no response"));
+    auto buy = [&](const std::string& item) -> std::optional<json> {  // the settled order, or nullopt on failure
+        // Retrying a purchase is only safe with an idempotency key: the timed-out attempt is still in
+        // Kafka and will be processed, and the retry must find that order rather than buy again.
+        char key[33];
+        std::snprintf(key, sizeof key, "%08x%08x%08x%08x", std::random_device{}(), std::random_device{}(),
+                      std::random_device{}(), std::random_device{}());
+        auto headers = auth;
+        headers.emplace("Idempotency-Key", key);
+        httplib::Result r;
+        for (int attempt = 0; attempt < 4; ++attempt) {
+            if (attempt) std::this_thread::sleep_for(1s);
+            r = http.Post("/store/orders", headers, json{{"item_id", item}}.dump(), "application/json");
+            if (r && r->status != 504) break;
+            ++out.order_retries;
+        }
+        if (!r || r->status != 202) {
+            fail("shop", "order " + item + ": " + (r ? std::to_string(r->status) + " " + r->body : "no response"));
+            return std::nullopt;
+        }
+        auto order_id = json::parse(r->body).at("order_id").get<std::string>();
+        auto ordered_at = Clock::now();
+        for (;;) {
+            if (Clock::now() > deadline) {
+                fail("shop", "order " + order_id + " stuck PENDING");
+                return std::nullopt;
+            }
+            std::this_thread::sleep_for(100ms);
+            r = http.Get("/store/orders/" + order_id, auth);
+            if (!r || r->status != 200) continue;
+            auto order = json::parse(r->body);
+            if (order.value("status", "") == "PENDING") continue;
+            out.order_s.push_back(secs(Clock::now() - ordered_at));
+            return order;
+        }
+    };
+    auto sword = buy("sword");
+    if (!sword) return out;
+    if ((*sword)["status"] != "COMPLETE") return fail("shop", "sword: " + sword->dump());
+    auto gold = buy("skin_gold");
+    if (!gold) return out;
+    if ((*gold)["status"] != "FAILED") return fail("shop", "gold skin should be unaffordable: " + gold->dump());
+
+    auto inv = json::parse(get("/inventory")->body);
+    auto want_after = want_coins - (*sword)["price"].get<long long>();
+    bool has_sword = false;
+    for (auto& it : inv["items"]) has_sword |= it["item_id"] == "sword";
+    if (inv.value("coins", 0LL) != want_after || !has_sword)
+        return fail("shop", "inventory after shopping: " + inv.dump() + ", want coins " + std::to_string(want_after));
     return out;
 }
 
@@ -207,8 +283,11 @@ int main(int argc, char** argv) {
         else if (k == "--queue") o.queue = v;
         else if (k == "--url") o.url = v;
         else if (k == "--timeout-s") o.timeout_s = std::stoi(v);
+        else if (k == "--shop") o.shop = v != "0";
+        else if (k == "--xp-multiplier") o.xp_multiplier = std::stod(v);
         else {
-            std::fprintf(stderr, "usage: botclient [--bots N] [--queue duel|brawl|mix] [--url U] [--timeout-s S]\n");
+            std::fprintf(stderr, "usage: botclient [--bots N] [--queue duel|brawl|mix] [--url U] [--timeout-s S]\n"
+                         "                 [--shop 0|1] [--xp-multiplier X]\n");
             return 2;
         }
     }
@@ -228,7 +307,7 @@ int main(int argc, char** argv) {
     auto took = secs(Clock::now() - started);
 
     std::map<std::string, int> stages;
-    std::vector<double> queue_s, play_s, settle_s;
+    std::vector<double> queue_s, play_s, settle_s, order_s;
     std::map<std::string, std::vector<const Outcome*>> matches;
     for (auto& r : outcomes) {
         stages[r.stage]++;
@@ -239,6 +318,7 @@ int main(int argc, char** argv) {
         queue_s.push_back(r.queue_s);
         play_s.push_back(r.play_s);
         settle_s.push_back(r.settle_s);
+        order_s.insert(order_s.end(), r.order_s.begin(), r.order_s.end());
         matches[r.match_id].push_back(&r);
     }
 
@@ -260,14 +340,18 @@ int main(int argc, char** argv) {
 
     std::printf("\nbots: %d in %.1fs\n", o.bots, took);
     for (auto& [stage, n] : stages) std::printf("  %-6s %d\n", stage.c_str(), n);
-    int retries = 0;
-    for (auto& r : outcomes) retries += r.retries;
+    int retries = 0, order_retries = 0;
+    for (auto& r : outcomes) retries += r.retries, order_retries += r.order_retries;
     std::printf("matches: %zu (%d bad, %d missing players)\n", matches.size(), bad, incomplete);
     std::printf("ticket creates retried after a timeout: %d\n", retries);
+    if (o.shop) std::printf("order creates retried after a timeout (same Idempotency-Key): %d\n", order_retries);
     std::printf("queue time s: p50 %.2f  p95 %.2f  max %.2f\n", pct(queue_s, 0.5), pct(queue_s, 0.95), pct(queue_s, 1));
     std::printf("join->result s: p50 %.2f  p95 %.2f\n", pct(play_s, 0.5), pct(play_s, 0.95));
     std::printf("result->profile+inventory s: p50 %.2f  p95 %.2f  max %.2f\n", pct(settle_s, 0.5),
                 pct(settle_s, 0.95), pct(settle_s, 1));
+    if (!order_s.empty())
+        std::printf("orders: %zu, placed->settled s: p50 %.2f  p95 %.2f  max %.2f\n", order_s.size(), pct(order_s, 0.5),
+                    pct(order_s, 0.95), pct(order_s, 1));
     bool ok = stages["ok"] == o.bots && bad == 0;
     std::printf("%s\n", ok ? "OK" : "FAIL");
     return ok ? 0 : 1;

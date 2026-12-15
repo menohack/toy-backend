@@ -10,8 +10,14 @@
 //   GET    /profile                             -> profile.get      (200 {level, xp, mmr, wins, ...})
 //   GET    /inventory                           -> inventory.get    (200 {coins, items, ledger})
 //   GET    /leaderboards/{mmr|xp|wins}?limit=N  -> leaderboard.get  (200 {top, me?})
+//   GET    /store/catalog                       -> store.catalog    (200 {discount_pct, items})
+//   POST   /store/orders  {item_id}             -> store.order.create (202 {order_id, price, status});
+//          safe to retry with the same "Idempotency-Key: <client-chosen, <= 64 chars>" header
+//   GET    /store/orders/{id}                   -> store.order.get  (200 {status: PENDING|COMPLETE|FAILED})
+//   GET    /liveops                             -> liveops.get      (200 {key: {value, until, active}})
+//   PUT    /admin/liveops/{key} {value, until?} -> liveops.set      (X-Admin-Key instead of a token)
 //   GET    /healthz                            -> 200 once this instance can receive replies, else 503
-// Every route but signup, login and healthz needs "Authorization: Bearer <token>".
+// Every other route needs "Authorization: Bearer <token>".
 //
 // Tokens are verified here, locally; services trust the player_id the gateway puts in a request.
 
@@ -63,6 +69,19 @@ std::optional<toy::auth::Claims> authed(const httplib::Request& req, httplib::Re
     return claims;
 }
 
+// Admin routes take a shared key (production: SSO + roles, and an audit trail). Constant-time
+// compare; an unset ADMIN_KEY disables them.
+bool admin(const httplib::Request& req, httplib::Response& res, const std::string& admin_key) {
+    auto given = req.get_header_value("X-Admin-Key");
+    unsigned diff = given.size() ^ admin_key.size();
+    for (std::size_t i = 0; i < given.size() && i < admin_key.size(); ++i) diff |= given[i] ^ admin_key[i];
+    if (admin_key.empty() || diff != 0) {
+        send_json(res, 403, {{"error", "admin key required"}});
+        return false;
+    }
+    return true;
+}
+
 }  // namespace
 
 int main() {
@@ -74,6 +93,7 @@ int main() {
 
     const auto brokers = toy::env("KAFKA_BROKERS", "kafka:9092");
     const auto secret = toy::env_required("TOKEN_SECRET");
+    const auto admin_key = toy::env("ADMIN_KEY");
     const auto port = toy::env_int("PORT", 8000);
     const auto workers = toy::env_int("HTTP_WORKERS", 64);
     const auto timeout = std::chrono::milliseconds(toy::env_int("REQUEST_TIMEOUT_MS", 5000));
@@ -172,6 +192,56 @@ int main() {
         forward(rpc, res, toy::topics::kMatchmakingRequests,
                 toy::Envelope::make("matchmaking.ticket.cancel", claims->player_id,
                                     {{"player_id", claims->player_id}, {"ticket_id", req.matches[1].str()}}));
+    });
+
+    // Store: the purchase saga (see services/store). Keyed by player_id.
+    http.Get("/store/catalog", [&](const httplib::Request& req, httplib::Response& res) {
+        auto claims = authed(req, res, secret);
+        if (!claims) return;
+        forward(rpc, res, toy::topics::kStoreRequests,
+                toy::Envelope::make("store.catalog", claims->player_id, {{"player_id", claims->player_id}}));
+    });
+
+    http.Post("/store/orders", [&](const httplib::Request& req, httplib::Response& res) {
+        auto claims = authed(req, res, secret);
+        if (!claims) return;
+        auto body = json_body(req, res);
+        if (!body) return;
+        auto idem_key = req.get_header_value("Idempotency-Key");
+        if (idem_key.size() > 64) return send_json(res, 400, {{"error", "Idempotency-Key is at most 64 chars"}});
+        forward(rpc, res, toy::topics::kStoreRequests,
+                toy::Envelope::make("store.order.create", claims->player_id,
+                                    {{"player_id", claims->player_id},
+                                     {"item_id", body->value("item_id", "")},
+                                     {"idempotency_key", idem_key}}));
+    });
+
+    http.Get(R"(/store/orders/([0-9a-f-]{36}))", [&](const httplib::Request& req, httplib::Response& res) {
+        auto claims = authed(req, res, secret);
+        if (!claims) return;
+        forward(rpc, res, toy::topics::kStoreRequests,
+                toy::Envelope::make("store.order.get", claims->player_id,
+                                    {{"player_id", claims->player_id}, {"order_id", req.matches[1].str()}}));
+    });
+
+    // Live ops: players read the active config; admins change it. Keyed by config key.
+    http.Get("/liveops", [&](const httplib::Request& req, httplib::Response& res) {
+        auto claims = authed(req, res, secret);
+        if (!claims) return;
+        forward(rpc, res, toy::topics::kLiveopsRequests, toy::Envelope::make("liveops.get", "all", json::object()));
+    });
+
+    http.Put(R"(/admin/liveops/([a-z_.]+))", [&](const httplib::Request& req, httplib::Response& res) {
+        if (!admin(req, res, admin_key)) return;
+        auto body = json_body(req, res);
+        if (!body) return;
+        auto key = req.matches[1].str();
+        forward(rpc, res, toy::topics::kLiveopsRequests,
+                toy::Envelope::make("liveops.set", key,
+                                    {{"key", key},
+                                     {"value", body->value("value", json())},
+                                     {"until", body->value("until", json())},
+                                     {"admin", "admin-key"}}));
     });
 
     // Read models, all keyed by player_id.

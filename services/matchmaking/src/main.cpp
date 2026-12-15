@@ -1,6 +1,7 @@
 // matchmaking (M2): a ticket pool per queue, and a matcher that groups tickets by MMR.
 //   consumes matchmaking.requests (ticket create/get/cancel), match.allocated,
 //            profile.updated (the MMR projection)                              (group "matchmaking")
+//            liveops.config (every instance: queues.closed)
 //   produces gateway.inbound (replies), match.formed (via the outbox)
 // Threads: outbox relay, consumer, matcher. The matcher for a queue runs on whichever instance holds
 // that queue's Redis lease; the form_match check-and-set keeps it safe if two briefly overlap.
@@ -18,6 +19,7 @@
 #include "matcher.hpp"
 #include "pool.hpp"
 #include "toy/common/config.hpp"
+#include "toy/common/live_config.hpp"
 #include "toy/common/log.hpp"
 #include "toy/common/topics.hpp"
 #include "toy/common/uuid.hpp"
@@ -50,8 +52,9 @@ std::map<std::string, std::size_t> parse_queues(const std::string& spec) {
 
 class Service {
 public:
-    Service(const std::string& redis_uri, toy::kafka::Producer& producer, std::map<std::string, std::size_t> queues)
-        : pool_(redis_uri), producer_(producer), queues_(std::move(queues)) {}
+    Service(const std::string& redis_uri, toy::kafka::Producer& producer, std::map<std::string, std::size_t> queues,
+            const toy::LiveConfig& config)
+        : pool_(redis_uri), producer_(producer), queues_(std::move(queues)), config_(config) {}
 
     void handle(const toy::kafka::InMessage& m) {
         auto e = toy::Envelope::parse(m.value);
@@ -66,6 +69,8 @@ public:
         if (e.type == "matchmaking.ticket.create") {
             auto queue = e.payload.value("queue", "");
             if (!queues_.contains(queue)) return reply_now(e, 400, {{"error", "unknown queue " + queue}});
+            for (auto& closed : config_.value("queues.closed", json::array()))
+                if (closed == queue) return reply_now(e, 409, {{"error", "queue " + queue + " is closed"}});
             pool_.create(e, player, queue, toy::new_uuid(), pool_.mmr_of(player), now_ms());
         } else if (e.type == "matchmaking.ticket.get") {
             auto t = pool_.get(e.payload.value("ticket_id", ""));
@@ -101,6 +106,7 @@ private:
     matchmaking::Pool pool_;
     toy::kafka::Producer& producer_;
     std::map<std::string, std::size_t> queues_;
+    const toy::LiveConfig& config_;
 };
 
 void run_matcher(std::stop_token st, const std::string& redis_uri, const std::map<std::string, std::size_t>& queues,
@@ -163,8 +169,12 @@ int main() {
     toy::log::info("matchmaking starting: instance={} queues={}", instance, toy::env("QUEUES", "duel:2,brawl:4"));
 
     toy::kafka::Producer producer(brokers, instance);
+    toy::LiveConfig config;
 
     std::vector<std::jthread> workers;
+    workers.emplace_back([&](std::stop_token st) {
+        toy::run_forever(st, "liveops", [&](std::stop_token st) { config.run(st, brokers, "matchmaking", instance); });
+    });
     workers.emplace_back([&](std::stop_token st) {
         toy::run_forever(st, "relay", [&](std::stop_token st) {
             toy::redis::run_outbox_relay(st, redis_uri, producer, instance);
@@ -172,7 +182,7 @@ int main() {
     });
     workers.emplace_back([&](std::stop_token st) {
         toy::run_forever(st, "consumer", [&](std::stop_token st) {
-            Service service(redis_uri, producer, queues);
+            Service service(redis_uri, producer, queues, config);
             toy::kafka::Consumer consumer(brokers, "matchmaking", instance,
                                           {topics::kMatchmakingRequests, topics::kMatchAllocated, topics::kProfileUpdated});
             toy::log::info("consuming {}, {}, {}", topics::kMatchmakingRequests, topics::kMatchAllocated,

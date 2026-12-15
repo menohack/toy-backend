@@ -34,5 +34,7 @@ add_subdirectory(services/profile)
 add_subdirectory(services/inventory)
 add_subdirectory(services/leaderboard)
 add_subdirectory(services/telemetry)
+add_subdirectory(services/store)
+add_subdirectory(services/liveops)
 
 add_subdirectory(tools/botclient)

@@ -104,6 +104,7 @@ services:
     restart: unless-stopped
     environment:
       TOKEN_SECRET: *token-secret
+      ADMIN_KEY: ${ADMIN_KEY:-dev-admin-key}
     depends_on:
       kafka-init: { condition: service_completed_successfully }
 
@@ -248,6 +249,46 @@ services:
     depends_on:
       <<: *service-deps
       telemetry-db: { condition: service_healthy }
+
+  # ---------- economy and live ops (M4) ----------
+  store-db:
+    image: postgres:17
+    environment:
+      <<: *postgres-env
+      POSTGRES_DB: store
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U toy -d store"]
+      interval: 2s
+      retries: 30
+
+  store:
+    image: toy/store:dev
+    build:
+      context: .
+      args: { SERVICE: store }
+    restart: unless-stopped
+    environment:
+      PG_URI: postgresql://toy:toy@store-db:5432/store
+    depends_on:
+      <<: *service-deps
+      store-db: { condition: service_healthy }
+
+  liveops-db:
+    <<: *mongo
+    hostname: liveops-db
+
+  liveops:
+    image: toy/liveops:dev
+    build:
+      context: .
+      args: { SERVICE: liveops }
+    restart: unless-stopped
+    environment:
+      MONGO_URI: mongodb://liveops-db:27017/?replicaSet=rs0
+      MONGO_DB: liveops
+    depends_on:
+      <<: *service-deps
+      liveops-db: { condition: service_healthy }
 
   # Load generator; runs inside the network so it can reach gameservers. Not started by `up`.
   # No depends_on: `compose run` would reconcile lb's dependencies and scale the gateways back to 1.

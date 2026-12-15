@@ -6,6 +6,7 @@
 // Collections:
 //   events       one document per event, _id = event_id (so it is also the inbox), TTL 7 days
 //   kpi_minute   _id = "YYYY-MM-DDTHH:MM": counts per event type, queue waits, matches per queue,
+//                orders by outcome, coins spent in the store (the soft-currency "revenue"),
 //                coins granted
 // The event insert and the rollup $inc are one transaction: a redelivery finds its event already
 // stored and adds nothing, so the rollups stay exact under at-least-once delivery.
@@ -40,7 +41,7 @@ using nlohmann::json;
 namespace {
 
 constexpr const char* kFactTopics =
-    R"(^(account\.created|match\.(formed|allocated|completed)|profile\.updated|inventory\.changed|store\.order\.[a-z]+)$)";
+    R"(^(account\.created|match\.(formed|allocated|completed)|profile\.updated|inventory\.changed|store\.order\.[a-z]+|liveops\.config)$)";
 
 // "2026-12-15T01:02:03.456Z" -> time_point
 std::chrono::system_clock::time_point parse_ts(const std::string& s) {
@@ -84,8 +85,12 @@ public:
             push = make_document(kvp("queue_wait_ms", make_document(kvp("$each", waits))));
         } else if (e.type == "match.completed" && e.payload.value("status", "") == "completed") {
             inc.append(kvp("matches_by_queue." + e.payload.value("queue", "unknown"), 1));
-        } else if (e.type == "inventory.changed") {
+        } else if (e.type == "inventory.changed" && e.payload.value("delta", 0LL) > 0) {
             inc.append(kvp("coins_granted", static_cast<std::int64_t>(e.payload.value("delta", 0LL))));
+        } else if (e.type == "store.order.completed") {
+            auto status = e.payload.value("status", "");
+            inc.append(kvp("orders." + status, 1));
+            if (status == "COMPLETE") inc.append(kvp("coins_spent", static_cast<std::int64_t>(e.payload.value("price", 0LL))));
         }
         update.append(kvp("$inc", inc.extract()));
         if (push) update.append(kvp("$push", *push));  // an empty $push is an error
