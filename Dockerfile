@@ -40,12 +40,13 @@ WORKDIR /src
 COPY CMakeLists.txt ./
 COPY libs libs
 COPY services services
+COPY tools tools
 # The build dir is a cache mount so rebuilds are incremental; copy the binary out of it.
 # sharing=locked: compose builds services in parallel, and two builds writing one tree corrupt it.
 RUN --mount=type=cache,target=/src/build,sharing=locked \
     cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo \
  && cmake --build build --target ${SERVICE} \
- && mkdir -p /out && cp build/services/${SERVICE}/${SERVICE} /out/app
+ && mkdir -p /out && cp build/bin/${SERVICE} /out/app
 
 FROM ubuntu:24.04 AS runtime
 ARG DEBIAN_FRONTEND=noninteractive

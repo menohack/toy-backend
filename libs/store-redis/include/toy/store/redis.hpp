@@ -11,6 +11,7 @@
 
 #include <stop_token>
 #include <string>
+#include <string_view>
 
 #include "toy/common/kafka.hpp"
 
@@ -19,6 +20,15 @@ namespace toy::redis {
 inline constexpr const char* kOutbox = "outbox";
 inline constexpr const char* kInboxPrefix = "inbox:";
 inline constexpr int kInboxTtlSeconds = 7 * 24 * 3600;
+
+// Prepends helper functions to a service's Lua script body:
+//   seen(event_id)           true if the inbox already has it
+//   mark(event_id)           records it in the inbox (call only once the change is certain)
+//   outbox(topic, key, value)
+//   publish(topic, envelope_json, payload)
+//                            the C++ side builds the envelope (ids, timestamps, causation); the
+//                            script fills in a payload only it can compute, then outboxes it
+std::string lua(std::string_view body);
 
 // Publishes outbox stream entries to Kafka until stop is requested. Throws on Redis/Kafka errors.
 void run_outbox_relay(std::stop_token st, const std::string& uri, kafka::Producer& producer,

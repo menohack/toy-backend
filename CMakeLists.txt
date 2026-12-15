@@ -5,6 +5,7 @@ set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
+set(CMAKE_RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)  # the Dockerfile copies build/bin/<target>
 add_compile_options(-Wall -Wextra -Wno-unused-parameter)
 
 find_package(Threads REQUIRED)
@@ -26,3 +27,8 @@ add_subdirectory(libs/store-redis)
 add_subdirectory(services/echo)
 add_subdirectory(services/account)
 add_subdirectory(services/gateway)
+add_subdirectory(services/matchmaking)
+add_subdirectory(services/director)
+add_subdirectory(services/gameserver)
+
+add_subdirectory(tools/botclient)

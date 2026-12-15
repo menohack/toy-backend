@@ -1,10 +1,14 @@
-// gateway (M1): the only thing clients talk to. HTTP + JSON in, Kafka requests out, replies back.
+// gateway: the only thing clients talk to. HTTP + JSON in, Kafka requests out, replies back.
 // Stateless: any instance can serve any request; a load balancer (HAProxy) spreads clients across them.
 //
-//   POST /signup  {username, password}  -> account.signup   (201 {player_id, token})
-//   POST /login   {username, password}  -> account.login    (200 {player_id, token})
-//   GET  /me      Bearer token          -> account.get      (200 {player_id, username, created_at})
-//   GET  /healthz                       -> 200 once this instance can receive replies, else 503
+//   POST   /signup  {username, password}        -> account.signup   (201 {player_id, token})
+//   POST   /login   {username, password}        -> account.login    (200 {player_id, token})
+//   GET    /me                                  -> account.get      (200 {player_id, username, created_at})
+//   POST   /matchmaking/tickets  {queue}        -> matchmaking.ticket.create  (202 {ticket_id, status})
+//   GET    /matchmaking/tickets/{id}            -> matchmaking.ticket.get     (200 {status, server_addr?, join_token?})
+//   DELETE /matchmaking/tickets/{id}            -> matchmaking.ticket.cancel  (200 | 409 once matched)
+//   GET    /healthz                             -> 200 once this instance can receive replies, else 503
+// Every route but signup, login and healthz needs "Authorization: Bearer <token>".
 //
 // Tokens are verified here, locally; services trust the player_id the gateway puts in a request.
 
@@ -47,6 +51,13 @@ std::optional<json> json_body(const httplib::Request& req, httplib::Response& re
         return std::nullopt;
     }
     return body;
+}
+
+// Verifies the bearer token, or answers 401 and returns nullopt.
+std::optional<toy::auth::Claims> authed(const httplib::Request& req, httplib::Response& res, const std::string& secret) {
+    auto claims = toy::auth::verify_token(toy::auth::bearer(req.get_header_value("Authorization")), secret);
+    if (!claims) send_json(res, 401, {{"error", "missing or invalid token"}});
+    return claims;
 }
 
 }  // namespace
@@ -127,10 +138,37 @@ int main() {
     });
 
     http.Get("/me", [&](const httplib::Request& req, httplib::Response& res) {
-        auto claims = toy::auth::verify_token(toy::auth::bearer(req.get_header_value("Authorization")), secret);
-        if (!claims) return send_json(res, 401, {{"error", "missing or invalid token"}});
+        auto claims = authed(req, res, secret);
+        if (!claims) return;
         forward(rpc, res, toy::topics::kAccountRequests,
                 toy::Envelope::make("account.get", claims->player_id, {{"player_id", claims->player_id}}));
+    });
+
+    // Matchmaking: keyed by player_id so one player's create/cancel stay in order.
+    http.Post("/matchmaking/tickets", [&](const httplib::Request& req, httplib::Response& res) {
+        auto claims = authed(req, res, secret);
+        if (!claims) return;
+        auto body = json_body(req, res);
+        if (!body) return;
+        forward(rpc, res, toy::topics::kMatchmakingRequests,
+                toy::Envelope::make("matchmaking.ticket.create", claims->player_id,
+                                    {{"player_id", claims->player_id}, {"queue", body->value("queue", "")}}));
+    });
+
+    http.Get(R"(/matchmaking/tickets/([0-9a-f-]{36}))", [&](const httplib::Request& req, httplib::Response& res) {
+        auto claims = authed(req, res, secret);
+        if (!claims) return;
+        forward(rpc, res, toy::topics::kMatchmakingRequests,
+                toy::Envelope::make("matchmaking.ticket.get", claims->player_id,
+                                    {{"player_id", claims->player_id}, {"ticket_id", req.matches[1].str()}}));
+    });
+
+    http.Delete(R"(/matchmaking/tickets/([0-9a-f-]{36}))", [&](const httplib::Request& req, httplib::Response& res) {
+        auto claims = authed(req, res, secret);
+        if (!claims) return;
+        forward(rpc, res, toy::topics::kMatchmakingRequests,
+                toy::Envelope::make("matchmaking.ticket.cancel", claims->player_id,
+                                    {{"player_id", claims->player_id}, {"ticket_id", req.matches[1].str()}}));
     });
 
     std::jthread server([&] {

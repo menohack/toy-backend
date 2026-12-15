@@ -13,4 +13,15 @@ inline constexpr const char* kAccountRequests = "account.requests";
 // account -> anyone. Key = player_id.
 inline constexpr const char* kAccountCreated = "account.created";
 
+// gateway -> matchmaking. Key = player_id, so one player's create/cancel stay in order.
+inline constexpr const char* kMatchmakingRequests = "matchmaking.requests";
+// matchmaking -> director. Key = match_id.
+inline constexpr const char* kMatchFormed = "match.formed";
+// director -> gameservers (each reads them all and keeps its own) and matchmaking. Key = match_id.
+inline constexpr const char* kMatchAllocated = "match.allocated";
+// gameserver -> director (and, from M3, profile and inventory). Key = match_id.
+inline constexpr const char* kMatchCompleted = "match.completed";
+// gameserver -> director, every couple of seconds. Key = server_id. Short retention.
+inline constexpr const char* kGameserverHeartbeat = "gameserver.heartbeat";
+
 }  // namespace toy::topics

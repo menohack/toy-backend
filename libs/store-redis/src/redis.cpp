@@ -1,6 +1,7 @@
 #include "toy/store/redis.hpp"
 
 #include <chrono>
+#include <format>
 #include <iterator>
 #include <string_view>
 #include <unordered_map>
@@ -16,6 +17,22 @@ namespace {
 constexpr const char* kGroup = "relay";
 constexpr auto kClaimEvery = std::chrono::seconds(10);
 }  // namespace
+
+std::string lua(std::string_view body) {
+    std::string s = std::format(R"lua(
+local function seen(event_id) return redis.call('EXISTS', '{0}' .. event_id) == 1 end
+local function mark(event_id) redis.call('SET', '{0}' .. event_id, '1', 'EX', {1}) end
+local function outbox(topic, key, value) redis.call('XADD', '{2}', '*', 'topic', topic, 'key', key, 'value', value) end
+local function publish(topic, envelope_json, payload)
+  local e = cjson.decode(envelope_json)
+  e.payload = payload
+  outbox(topic, e.key, cjson.encode(e))
+end
+)lua",
+                                kInboxPrefix, kInboxTtlSeconds, kOutbox);
+    s += body;
+    return s;
+}
 
 void run_outbox_relay(std::stop_token st, const std::string& uri, kafka::Producer& producer,
                       const std::string& consumer_name) {

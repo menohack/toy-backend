@@ -1,5 +1,6 @@
 # Run from WSL:  docker compose up -d --build                      -> http://localhost:8000
-# Scale:         docker compose up -d --scale gateway=3 --scale account=2
+# Scale:         docker compose up -d --scale gateway=3 --scale gameserver=3
+# Bots:          docker compose run --rm --build botclient --bots 40
 # M0 echo:       docker compose --profile echo up -d --build
 # Topic UI:      docker compose --profile tools up -d console        -> http://localhost:8080
 name: toy
@@ -7,6 +8,18 @@ name: toy
 x-kafka-image: &kafka-image apache/kafka:3.9.1
 
 x-token-secret: &token-secret ${TOKEN_SECRET:-dev-only-secret-do-not-use-in-prod}
+
+# A service's own Redis: AOF, fsync every second (state must be rebuildable from Kafka, see DESIGN.md).
+x-redis: &redis
+  image: redis:7.4
+  command: ["redis-server", "--appendonly", "yes", "--appendfsync", "everysec"]
+  healthcheck:
+    test: ["CMD", "redis-cli", "ping"]
+    interval: 2s
+    retries: 30
+
+x-service-deps: &service-deps
+  kafka-init: { condition: service_completed_successfully }
 
 x-echo: &echo
   profiles: [echo]
@@ -102,6 +115,62 @@ services:
     depends_on:
       kafka-init: { condition: service_completed_successfully }
       account-db: { condition: service_healthy }
+
+  # ---------- match loop (M2) ----------
+  matchmaking-db:
+    <<: *redis
+
+  matchmaking:
+    image: toy/matchmaking:dev
+    build:
+      context: .
+      args: { SERVICE: matchmaking }
+    restart: unless-stopped
+    environment:
+      REDIS_URI: tcp://matchmaking-db:6379
+      QUEUES: duel:2,brawl:4
+    depends_on:
+      <<: *service-deps
+      matchmaking-db: { condition: service_healthy }
+
+  director-db:
+    <<: *redis
+
+  director:
+    image: toy/director:dev
+    build:
+      context: .
+      args: { SERVICE: director }
+    restart: unless-stopped
+    environment:
+      REDIS_URI: tcp://director-db:6379
+    depends_on:
+      <<: *service-deps
+      director-db: { condition: service_healthy }
+
+  # No store and no published ports: clients reach it on its container address (UDP 7777), which it
+  # advertises in its heartbeat. Production would use a fleet manager that assigns public ports.
+  gameserver:
+    image: toy/gameserver:dev
+    build:
+      context: .
+      args: { SERVICE: gameserver }
+    restart: unless-stopped
+    environment:
+      CAPACITY: 8
+      MATCH_MS: 3000
+    depends_on: *service-deps
+
+  # Load generator; runs inside the network so it can reach gameservers. Not started by `up`.
+  # No depends_on: `compose run` would reconcile lb's dependencies and scale the gateways back to 1.
+  botclient:
+    profiles: [tools]
+    image: toy/botclient:dev
+    build:
+      context: .
+      args: { SERVICE: botclient }
+    environment:
+      GATEWAY_URL: http://lb:8000
 
   # ---------- echo (M0): the same binary against each store ----------
   echo-pg-db:

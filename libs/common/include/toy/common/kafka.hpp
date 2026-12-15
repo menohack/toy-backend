@@ -28,7 +28,8 @@ struct InMessage {
     std::string value;
 };
 
-// Idempotent producer (acks=all). Only the outbox relays use it: services never produce directly.
+// Idempotent producer (acks=all). Outbox relays use it, and so do publishes that need no atomicity
+// with a state change: read-only replies, gateway requests, gameserver heartbeats and results.
 class Producer {
 public:
     Producer(const std::string& brokers, const std::string& client_id);

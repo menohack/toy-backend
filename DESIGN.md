@@ -1,6 +1,6 @@
 # Toy Game Backend — Design (North Star)
 
-Status: draft v0.3 · Owner: James · Living doc, update as decisions change.
+Status: draft v0.4 · Owner: James · Living doc, update as decisions change.
 
 ## Goal
 
@@ -45,9 +45,9 @@ and which to buy. See [Interview map](#interview-map).
 | **profile** | Player profile, level/XP, MMR. | **MongoDB:** one document per player | `profile.requests`, `account.created`, `match.completed` | `profile.updated`, replies |
 | **inventory** | Wallet (soft currency) and items, with an append-only ledger. | **Postgres:** wallets, items, ledger | `inventory.commands`, `account.created`, `match.completed` | `inventory.changed` |
 | **store** | Catalog and purchase orders. | **Postgres:** catalog, orders | `store.requests`, `inventory.changed` | `inventory.commands`, `store.order.completed` |
-| **matchmaking** | Holds the ticket queue and groups players into matches by MMR. | **Redis:** ticket pool (a ZSET per queue, scored by MMR, tickets expire by TTL), MMR projection (a hash) | `matchmaking.requests`, `profile.updated`, `match.allocated` | `match.formed`, replies (ticket status, with the server address once allocated) |
-| **director** | Match lifecycle: assigns a game server to each match, issues a join token per player, and tracks server health. | **Redis:** a heartbeat key per server with a TTL (expired key = dead server), active matches (hashes) | `match.formed`, `gameserver.heartbeat`, `match.completed` | `match.allocated` |
-| **gameserver** | Fake simulation. Clients connect over UDP and present a join token, the server "plays" the match for a few seconds, then reports the result. | — (in-memory) | `match.allocated` | `gameserver.heartbeat` (includes its UDP address), `match.completed` |
+| **matchmaking** | Holds the ticket queue and groups players into matches by MMR. One instance runs the matcher per queue (a Redis lease); the others stand by. | **Redis:** ticket hashes (expire by TTL), a ZSET per queue scored by MMR, one searching ticket per player, MMR projection (a hash) | `matchmaking.requests`, `profile.updated` *(M3)*, `match.allocated` | `match.formed`, replies (ticket status, with the server address and join token once ready) |
+| **director** | Match lifecycle: assigns a game server to each match, issues a join token per player, and tracks server health. Parks matches in a FIFO when every server is full. | **Redis:** a ZSET of servers scored by last heartbeat (stale = dead), a hash per server (address, capacity, slots in use), match hashes, the pending FIFO | `match.formed`, `gameserver.heartbeat` (every instance reads all), `match.completed` | `match.allocated` |
+| **gameserver** | Fake simulation. Clients connect over UDP and present a join token, the server "plays" the match for a few seconds, then reports the result. | — (in-memory) | `match.allocated` (every instance reads all, keeps its own) | `gameserver.heartbeat` (UDP address, capacity, boot id), `match.completed` — both produced directly |
 | **leaderboard** | Ranked views of players. | **Redis:** a ZSET per board | `profile.updated`, `leaderboard.requests` | replies |
 | **liveops** | Remote config, feature flags and timed events (for example a double-XP weekend, a store sale, closing a queue). | **MongoDB:** config and event documents | `liveops.requests` (admin) | `liveops.config` (compacted) |
 | **telemetry** | Reads every topic and rolls the events up into KPIs: CCU, matches per minute, queue time p50/p95, revenue. MongoDB stands in for a data warehouse. | **MongoDB:** time-series collection of raw events, KPI rollups | `*` (regex subscription, its own consumer group) | — |
@@ -87,8 +87,8 @@ writes. Every Redis-backed service must therefore recover from Kafka:
 - **leaderboard and the MMR projection:** replay `profile.updated` from offset 0. That topic is
   compacted by `player_id`.
 - **matchmaking:** lost tickets are dropped, and those players queue again.
-- **director:** rebuilds active matches from the `match.*` topics. It waits one heartbeat interval
-  before declaring any server dead.
+- **director:** the server list rebuilds itself from heartbeats within one interval. Active matches
+  would be rebuilt from the `match.*` topics *(not built yet)*.
 
 ## Graph
 
@@ -176,18 +176,30 @@ flowchart LR
     aren't for it. *Simple, but it's the first scaling limit to discuss* (see the open questions).
   - **Readiness:** a gateway reports healthy only once its reply partitions are assigned. Otherwise
     `latest` would skip replies sent in that gap, and their requests would time out.
+- **Two ways to consume.** Most consumers share a group, so the instances *split* the partitions.
+  Three *broadcast* instead (a group per instance, from `latest`, no commits), because the message
+  is for one specific instance or every instance needs it:
+  - gateways read every reply and keep their own;
+  - gameservers read every `match.allocated` and keep the ones naming them;
+  - directors each read every heartbeat, so one director dying can't stall liveness (see M2).
+
+  A broadcast consumer only becomes ready, and advertises itself, once its partitions are assigned.
+- **Never block a consumer on a resource.** A handler that can't proceed (no free gameserver) parks
+  the work in its store and returns. Retrying in place would hold back every later message on that
+  consumer, including the one that frees the resource (M2's deadlock).
 - **When a publish goes through the outbox:** only when it must be atomic with a state change. A
   signup writes the account, `account.created` and its reply in one transaction. Read-only replies
-  (login, get) are produced directly. The gateway has no state, so it produces its requests
-  directly.
+  (login, get) are produced directly. The gateway and gameserver have no store, so they produce
+  directly. A gameserver keeps a result in memory until Kafka confirms it, and retries with the same
+  `event_id`.
 - **Async actions:** a request that starts long-running work, such as joining a queue or placing an
   order, gets an immediate reply carrying an id, and the gateway returns `202`. Each poll after that is
   an ordinary request/reply.
 - **Partitions:** 6 per topic to start. That's more than we expect to run per service, so scaling up
   has room.
-- **Retention:** `gateway.inbound` and `account.requests` keep messages for 1 hour. A reply is
-  useless once its request has timed out, and signup/login requests carry passwords, so they
-  shouldn't sit on disk. *(Production would carry credentials over a direct TLS call to auth, not
+- **Retention:** `gateway.inbound`, `*.requests` and `gameserver.heartbeat` keep messages for 1
+  hour. A reply or heartbeat is useless once it is old, and signup/login requests carry passwords, so
+  they shouldn't sit on disk. *(Production would carry credentials over a direct TLS call to auth, not
   through a log.)*
 - **Auth:** account signs JWTs with HS256 and a 24h expiry, and the gateway verifies them locally on
   every request. Services trust the `player_id` the gateway puts in a request. *(Production: an
@@ -201,16 +213,20 @@ flowchart LR
    the gateway without another trip to account. Account also publishes `account.created`, and in
    response profile creates a profile and inventory grants a starter wallet.
 2. **Match loop (the core one).**
-   1. The client sends `POST /matchmaking/tickets`. The gateway publishes it to
-      `matchmaking.requests`, keyed by `queue_id` so that one instance owns each queue. The client
-      gets back `202 {ticket_id}`.
+   1. The client sends `POST /matchmaking/tickets {queue}`. The gateway publishes it to
+      `matchmaking.requests`, keyed by `player_id` so one player's create and cancel stay in order.
+      The client gets back `202 {ticket_id}`. A player has one searching ticket at a time, so a retry
+      after a `504` returns the same ticket.
    2. The client polls `GET /matchmaking/tickets/{id}`.
-   3. Matchmaking publishes `match.formed`. Director picks a gameserver that has a recent heartbeat
-      and publishes `match.allocated{server_addr, join_tokens}`, keyed by `server_id`.
+   3. The matcher for that queue (whichever instance holds the queue's Redis lease) groups tickets
+      by MMR and publishes `match.formed`, keyed by `match_id`. Director picks the least-loaded
+      gameserver with a recent heartbeat, or parks the match until one frees up, and publishes
+      `match.allocated{server_addr, players + join_tokens}`, keyed by `match_id`.
    4. Matchmaking also consumes `match.allocated` and stores the address and the player's token on
       the ticket. The client's next poll returns `ready` with both.
    5. The client connects to the gameserver over UDP and presents its token. The gameserver checks
-      it against the `match.allocated` it received, plays the match, and publishes `match.completed`.
+      it against the `match.allocated` it received. It starts when everyone has joined (or after a
+      20s join window), plays, and publishes `match.completed`. Clients get their result over UDP.
    6. Profile updates XP and MMR and publishes `profile.updated`, which feeds leaderboard and
       matchmaking's MMR projection. Inventory grants rewards, and director closes the match.
    7. The client polls profile and inventory to see the results.
@@ -220,7 +236,9 @@ flowchart LR
    `inventory.changed{order_id, ok|insufficient_funds}`. Store marks the order COMPLETE or FAILED. The
    client polls `GET /store/orders/{id}`. *A saga in miniature.*
 4. **Failure: a gameserver dies.** The clients' UDP traffic stops. Director notices the missing
-   heartbeats and publishes `match.aborted` *(TBD)*, which re-queues the players or refunds them.
+   heartbeats (6s), drops the server and marks its matches `lost`. A restarted server is spotted by its
+   new boot id. *Not built yet:* publishing `match.aborted`, so matchmaking can mark the tickets and
+   the players re-queue. Today their clients just time out.
 
 ## Tech stack
 
@@ -235,7 +253,10 @@ flowchart LR
   would remove the cap.
 - Load balancer: HAProxy in front of the gateways. It finds the replicas through Docker DNS and
   health-checks `/healthz`.
-- UDP at the gameserver: Boost.Asio.
+- UDP at the gameserver: plain POSIX sockets, one text line per datagram. One thread receives
+  packets and advances the matches.
+- One binary per target in `build/bin/`, which the Dockerfile copies out. botclient (`tools/`)
+  is built the same way.
 - Infra: one Kafka broker in KRaft mode and one store container per service. MongoDB runs as a
   single-node replica set and Redis with AOF on. All of it runs in Docker Compose on WSL2, optionally
   with Redpanda Console to look at topics.
@@ -247,9 +268,12 @@ flowchart LR
 
 ```
 docker compose up -d --build                                  # the game backend, on :8000
-docker compose up -d --scale gateway=3 --scale account=2      # more instances
+docker compose up -d --scale gateway=3 --scale account=2 \
+    --scale matchmaking=2 --scale director=2 --scale gameserver=3   # more instances
 docker compose logs -f account                                # a service's logs
 sh scripts/m1-check.sh                                        # signup/login/me + burst, via the LB
+sh scripts/m2-check.sh [bots]                                 # ticket API + full match loop
+docker compose run --rm --build botclient --bots 200          # simulated players (inside the network)
 docker compose --profile echo up -d --build                   # M0 echo services (off by default)
 sh scripts/m0-check.sh                                        # outbox→Kafka→inbox, exactly once
 docker compose --profile tools up -d console                  # topic browser on :8080
@@ -270,7 +294,7 @@ services/<name>/    # one dir per service: src/, CMakeLists.txt (the root Docker
 infra/kafka/        # create-topics.sh: every topic, its partitions and config
 infra/haproxy/      # load balancer config for the gateway replicas
 scripts/            # checks and chaos helpers
-tools/botclient/
+tools/botclient/    # simulated players: HTTP to the gateway, UDP to gameservers
 ```
 
 ## Milestones
@@ -304,7 +328,36 @@ tools/botclient/
       Kafka's 45s default. Lowering it to 10s cut that to 20 `504`s out of 1,500 signups.
     - **Right after a deploy, latency spikes** (p95 around 5.8s) while the consumer groups settle.
     - **Parallel `docker compose build`s corrupted the shared build cache.** It's now locked.
-- **M2 Match loop:** matchmaking → director → gameserver → `match.completed`.
+- **M2 Match loop ✅** matchmaking → director → gameserver → `match.completed`.
+  - *How:* two queues, `duel` (2 players) and `brawl` (4). The matcher sorts a queue by MMR and takes
+    the first group whose spread the longest-waiting ticket accepts (50 MMR, +50 per second waited).
+    MMR is a stable placeholder per player (800–1200) until profile publishes real MMR in M3.
+    `tools/botclient` plays as N players: signup, queue, poll, UDP join, result. `scripts/m2-check.sh`
+    tests the ticket API, runs the bots, then checks that each match has exactly one
+    `match.formed`, `match.allocated` and `match.completed`, and that director freed every slot.
+  - *Result:* every check passed with gateway×3, matchmaking×2, director×2 and gameserver×3. With
+    200 bots, I killed (`kill -9` + restart) the matchmaking instance holding the lease and a director
+    mid-run: 200/200 bots finished, there were 75 matches with exactly one event each per topic, and
+    the lease moved in about 3s. Queue time was p50 13s with 3 gameservers (24 slots for 75
+    matches) and p50 1.1s with 10. Killing two gameservers mid-match lost their 16 players. That's
+    expected until `match.aborted` exists.
+  - *Learned:*
+    - **Don't block a consumer on a resource.** The first director retried "no free server" in place.
+      That blocked the same consumer that reads `match.completed`, the only thing that frees a server,
+      so the fleet sat at 24/24 forever. Now matches wait in a Redis FIFO instead.
+    - **A failure detector must be slower than the path it watches.** Killing one director stalled its
+      share of the heartbeat partitions for the 10s session timeout. The other director then declared
+      two healthy servers dead (6s timeout) and reset their slot counts while their matches were still
+      running. Fix: every director reads every heartbeat, and a director that hears nothing at all
+      doesn't reap. The gameserver's join window went from 10s to 20s for the same reason: a
+      matchmaking failover can delay "ready" by about 10s.
+    - **Make the client retry safe, then retry.** One searching ticket per player means a 504'd
+      `POST /matchmaking/tickets` can simply be repeated.
+    - **Leases plus check-and-set.** The lease keeps one matcher per queue. The `form_match` script
+      only matches tickets that are still `searching`, so it stays correct even while two instances
+      overlap during a handoff.
+    - **`compose run` reconciles dependencies.** botclient depending on `lb` scaled the gateways back
+      to 1. It has no `depends_on` now.
 - **M3 Consumers:** profile, inventory, leaderboard and telemetry, all reacting to events.
 - **M4 Economy and live ops:** the store purchase saga, plus liveops config (e.g. a double-XP event).
 - **M5 Break it:** run with `--scale`, kill instances mid-flow, watch consumer rebalances, replay topics,
@@ -326,8 +379,8 @@ tools/botclient/
 
 | Topic Mark may raise | Where it lives here | Build or buy (e.g. AccelByte) |
 |---|---|---|
-| Multiplayer sessions | director + gameserver; clients play over UDP and join with a token; heartbeats; `match.aborted` | Buy dedicated-server fleet management early; build director logic only if it's a differentiator |
-| Matchmaking | matchmaking, one owner per queue partition, MMR projection | Buy first, build once custom rules matter |
+| Multiplayer sessions | director + gameserver; clients play over UDP and join with a token; heartbeats with a boot id; matches wait in a FIFO when the fleet is full; `match.aborted` | Buy dedicated-server fleet management early; build director logic only if it's a differentiator |
+| Matchmaking | matchmaking: a matcher per queue behind a Redis lease, check-and-set to form matches, MMR window that widens with wait time, MMR projection | Buy first, build once custom rules matter |
 | Player data / persistence | One store per service: Postgres for money and identity, MongoDB for player documents, Redis for short-lived state that can be rebuilt; outbox/inbox; projections | Buy IAM and cloud save; build the game-specific data |
 | Live ops | liveops + compacted `liveops.config` | Build; it's cheap and tied to the game design |
 | Telemetry | telemetry tap → KPIs | Pipe events to a warehouse; build dashboards only |
@@ -352,18 +405,31 @@ The first hire beyond that is an SRE/devops engineer, once there are real player
   the broadcast, or give each gateway instance its own reply partition or topic?
 - Polling: what interval balances load against latency? When does it make sense to switch to
   long-polling, which needs no WebSocket?
-- Join tokens: signed by director with a shared key (so the gameserver checks them offline), or just
-  compared against the list in `match.allocated`?
-- Matchmaking: is one owner per queue partition enough? The tickets live in the service's shared Redis,
-  so they survive a rebalance. Is it safe for two instances to briefly both own a queue during the
-  handoff? (Use a fencing token or a Lua check-and-set.)
+- ~~Join tokens: signed, or compared against `match.allocated`?~~ M2 compares them against the list
+  in `match.allocated`, which the gameserver already has to read. Signed tokens would only matter
+  if the gameserver could get a join before its allocation.
+- ~~Matchmaking ownership?~~ M2: a Redis lease per queue (3s TTL) picks the matcher, and the
+  `form_match` check-and-set keeps an overlap during a handoff safe. Requests are keyed by player,
+  not queue.
+- Aborted matches (M5): director marks a dead server's matches `lost` but tells no one. It should
+  publish `match.aborted`, matchmaking should mark the tickets, and clients should re-queue.
+  Today clients poll a server that no longer knows the match until they time out.
+- Gameserver capacity is enforced only by director's count. Should the gameserver refuse
+  allocations past its capacity, and how would director learn of that?
+- Broadcast fan-out: every gameserver reads every `match.allocated`. That is fine for tens of
+  servers. For thousands, use a topic or partition per fleet region, or a pull (the gameserver asks
+  for work), as Agones does.
+- Capacity planning: queue time was set by server slots, not by matchmaking. 24 slots gave p50
+  13s; 80 slots gave 1.1s. Autoscaling the fleet on director's pending-FIFO length is the obvious
+  signal.
 - Redis durability: is `appendfsync everysec` with rebuild-from-Kafka enough for director, or should
   match records move to MongoDB?
 - Outbox ordering: with several relay instances, two outbox records with the same key can be
   published out of order. Each claim method splits work by record, not by key: `SKIP LOCKED`, the
   Mongo leases, and the Redis stream consumer group. Options: one active relay per service (a leader
-  lease), or relays that each own a hash range of keys. M2's per-player and per-match flows will
-  need one of these.
+  lease), or relays that each own a hash range of keys. M2 avoided the problem: each match emits
+  one event per topic, and replies go to a waiting caller. Profile's `profile.updated` stream (M3)
+  will need ordering.
 - Do we need ordered, exactly-once handling anywhere, or is idempotent at-least-once enough everywhere?
 - Schema evolution: is `version` in the envelope enough, or do we use protobuf with a schema registry?
 - Language: this repo uses C++ because it's quickest for me, but my prep notes lean toward Rust or Go for a

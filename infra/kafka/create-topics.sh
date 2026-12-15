@@ -21,5 +21,12 @@ create gateway.inbound 6 --config retention.ms=$HOUR_MS   # replies: useless onc
 create account.requests 6 --config retention.ms=$HOUR_MS  # carries passwords: keep on disk briefly
 create account.created 6
 
+# M2
+create matchmaking.requests 6 --config retention.ms=$HOUR_MS
+create match.formed 6
+create match.allocated 6
+create match.completed 6
+create gameserver.heartbeat 6 --config retention.ms=$HOUR_MS   # only the latest one matters
+
 echo "topics:"
 $KT --bootstrap-server "$BOOTSTRAP" --list
