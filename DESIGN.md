@@ -121,7 +121,8 @@ flowchart LR
     class prof,lo,tel mongo
     class mm,dir,lb redis
 
-    client -- HTTP + JSON --> gw
+    lbx[HAProxy]
+    client -- HTTP + JSON --> lbx --> gw
     client <-.->|UDP gameplay| gs
 
     gw -- account.requests --> acc
@@ -165,16 +166,33 @@ flowchart LR
   as a UTF-8 string for its key and a JSON envelope for its value:
   `{ event_id, type, version, occurred_at, key, correlation_id, causation_id, reply_to?, payload }`.
   Only client↔gameserver UDP uses its own small packet format.
-- **Request/reply over Kafka:** the gateway sends `{correlation_id, reply_to: <gateway_instance_id>}`
-  and holds the HTTP request open. The service writes its reply to `gateway.inbound`. Each gateway
-  instance reads every partition of `gateway.inbound` under its own consumer group (a broadcast),
-  keeps only replies addressed to it, and drops the rest. *Simple, but every gateway sees every reply,*
-  so this is the first scaling limit to discuss (see the open questions).
+- **Request/reply over Kafka:** the gateway publishes the request with
+  `reply_to = <gateway instance id>` and holds the HTTP request open, up to 5s before returning `504`.
+  The service replies on `gateway.inbound` with `causation_id = <request event_id>` (the gateway
+  matches on this) and key = `reply_to`. The payload is `{status, body}`, which the gateway turns
+  straight into the HTTP response.
+  - **Every gateway reads every reply.** Each gateway instance reads every partition of
+    `gateway.inbound` under its own consumer group, starting from `latest`, and drops replies that
+    aren't for it. *Simple, but it's the first scaling limit to discuss* (see the open questions).
+  - **Readiness:** a gateway reports healthy only once its reply partitions are assigned. Otherwise
+    `latest` would skip replies sent in that gap, and their requests would time out.
+- **When a publish goes through the outbox:** only when it must be atomic with a state change. A
+  signup writes the account, `account.created` and its reply in one transaction. Read-only replies
+  (login, get) are produced directly. The gateway has no state, so it produces its requests
+  directly.
 - **Async actions:** a request that starts long-running work, such as joining a queue or placing an
   order, gets an immediate reply carrying an id, and the gateway returns `202`. Each poll after that is
   an ordinary request/reply.
 - **Partitions:** 6 per topic to start. That's more than we expect to run per service, so scaling up
   has room.
+- **Retention:** `gateway.inbound` and `account.requests` keep messages for 1 hour. A reply is
+  useless once its request has timed out, and signup/login requests carry passwords, so they
+  shouldn't sit on disk. *(Production would carry credentials over a direct TLS call to auth, not
+  through a log.)*
+- **Auth:** account signs JWTs with HS256 and a 24h expiry, and the gateway verifies them locally on
+  every request. Services trust the `player_id` the gateway puts in a request. *(Production: an
+  asymmetric algorithm so the gateway holds only a public key, short-lived tokens with refresh, and a
+  revocation list.)*
 
 ## Key flows
 
@@ -209,10 +227,15 @@ flowchart LR
 - C++20 and CMake, built inside Docker with no vcpkg. Ubuntu 24.04 packages provide most
   libraries; mongo-cxx-driver and redis-plus-plus are built from source in a cached `deps` stage.
   There's one root `Dockerfile`, and `--build-arg SERVICE=<name>` picks which service it builds.
-- Kafka client: librdkafka (through `modern-cpp-kafka` or the plain C++ API; *TBD*).
-- Stores: libpqxx (Postgres), mongo-cxx-driver (MongoDB; a heavy vcpkg build), redis-plus-plus (Redis,
-  built on hiredis).
-- JSON: nlohmann/json. HTTP at the gateway: Boost.Beast *(TBD)*. UDP at the gameserver: Boost.Asio.
+- Kafka client: librdkafka through its plain C++ API, wrapped in `libs/common/kafka`.
+- Stores: libpqxx (Postgres), mongo-cxx-driver (MongoDB), redis-plus-plus (Redis, built on hiredis).
+- JSON: nlohmann/json. Auth: OpenSSL (HMAC for JWTs, PBKDF2 for passwords), in `libs/auth`.
+- HTTP at the gateway: cpp-httplib. Each in-flight request holds one worker thread (64 per instance)
+  while it waits for its Kafka reply: simple, but it caps concurrency. Boost.Beast with async waits
+  would remove the cap.
+- Load balancer: HAProxy in front of the gateways. It finds the replicas through Docker DNS and
+  health-checks `/healthz`.
+- UDP at the gameserver: Boost.Asio.
 - Infra: one Kafka broker in KRaft mode and one store container per service. MongoDB runs as a
   single-node replica set and Redis with AOF on. All of it runs in Docker Compose on WSL2, optionally
   with Redpanda Console to look at topics.
@@ -223,12 +246,14 @@ flowchart LR
 ## Running (from WSL, repo root)
 
 ```
-docker compose up -d --build                                  # everything
-docker compose up -d --scale echo-pg=3 --scale echo-mongo=2   # more instances
-docker compose logs -f echo-pg                                # a service's logs
+docker compose up -d --build                                  # the game backend, on :8000
+docker compose up -d --scale gateway=3 --scale account=2      # more instances
+docker compose logs -f account                                # a service's logs
+sh scripts/m1-check.sh                                        # signup/login/me + burst, via the LB
+docker compose --profile echo up -d --build                   # M0 echo services (off by default)
 sh scripts/m0-check.sh                                        # outbox→Kafka→inbox, exactly once
 docker compose --profile tools up -d console                  # topic browser on :8080
-docker compose down -v                                        # stop and wipe all data
+docker compose --profile echo down -v                         # stop everything and wipe all data
 ```
 
 ## Repo layout
@@ -236,12 +261,14 @@ docker compose down -v                                        # stop and wipe al
 ```
 DESIGN.md
 docker-compose.yml
-libs/common/        # kafka wrapper, envelope, config, logging
+libs/common/        # kafka wrapper, envelope, topics, config, logging
+libs/auth/          # JWT (HS256) tokens, PBKDF2 password hashing
 libs/store-pg/      # pg wrapper + outbox relay (polling) + inbox
 libs/store-mongo/   # mongo wrapper + outbox relay (change stream) + inbox
 libs/store-redis/   # redis wrapper + Lua outbox/inbox + stream relay
 services/<name>/    # one dir per service: src/, CMakeLists.txt (the root Dockerfile builds it)
 infra/kafka/        # create-topics.sh: every topic, its partitions and config
+infra/haproxy/      # load balancer config for the gateway replicas
 scripts/            # checks and chaos helpers
 tools/botclient/
 ```
@@ -260,7 +287,23 @@ tools/botclient/
   - *Learned:* `docker kill` doesn't trigger a restart policy, so simulate a crash with kill then
     `docker start`. Rebalances cause commit failures ("generation id is not valid"), and the
     redeliveries that follow are what the inbox exists for.
-- **M1 Login:** gateway + account; request/reply over Kafka.
+- **M1 Login ✅** gateway + account; request/reply over Kafka.
+  - *How:* clients reach HAProxy on `:8000`, which spreads requests across the gateways. Account
+    (Postgres) handles `account.signup`, `account.login` and `account.get`. `scripts/m1-check.sh`
+    covers the happy paths, the error paths (409, 400, 401, a tampered token), a burst of 200
+    signups and 200 logins, and one `account.created` per signup.
+  - *Result:* with gateway×3 and account×2, every check passed and the load balancer split requests
+    evenly (773/773/765). Login latency was about 90ms p50 and 240ms p95 at 25 concurrent clients.
+    Most of that is queueing behind the PBKDF2 hash, which each account instance computes one login
+    at a time.
+  - *Learned:*
+    - **A timeout isn't a failure.** I killed an account instance in the middle of 300 signups. 65
+      clients got `504`, yet all 300 accounts were eventually created, each with exactly one
+      `account.created`. A client that retries a 504'd signup gets `409`.
+    - **A hard-killed consumer stalls its partitions** until the session times out: about 50s with
+      Kafka's 45s default. Lowering it to 10s cut that to 20 `504`s out of 1,500 signups.
+    - **Right after a deploy, latency spikes** (p95 around 5.8s) while the consumer groups settle.
+    - **Parallel `docker compose build`s corrupted the shared build cache.** It's now locked.
 - **M2 Match loop:** matchmaking → director → gameserver → `match.completed`.
 - **M3 Consumers:** profile, inventory, leaderboard and telemetry, all reacting to events.
 - **M4 Economy and live ops:** the store purchase saga, plus liveops config (e.g. a double-XP event).
@@ -300,6 +343,11 @@ The first hire beyond that is an SRE/devops engineer, once there are real player
 
 ## Open questions
 
+- Client retries after a timeout: should we take an `Idempotency-Key` header, use it as the request's
+  `event_id`, and store each reply so a retry gets the original answer instead of a `409`?
+- Faster restarts: static group membership (`group.instance.id`) would let a restarted instance
+  take its partitions back without a rebalance. That needs a stable id per replica, which Compose
+  `--scale` doesn't provide.
 - Gateway fan-in: a reply has to reach the gateway instance that is holding the HTTP request. Keep
   the broadcast, or give each gateway instance its own reply partition or topic?
 - Polling: what interval balances load against latency? When does it make sense to switch to

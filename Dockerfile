@@ -30,6 +30,10 @@ RUN git clone --depth 1 -b ${REDISPP_VERSION} https://github.com/sewenew/redis-p
  && rm -rf /tmp/redispp \
  && ldconfig
 
+# HTTP server for the gateway (M1). Separate layer so the driver builds above stay cached.
+RUN apt-get update && apt-get install -y --no-install-recommends libcpp-httplib-dev \
+    && rm -rf /var/lib/apt/lists/*
+
 FROM deps AS build
 ARG SERVICE
 WORKDIR /src
@@ -37,7 +41,8 @@ COPY CMakeLists.txt ./
 COPY libs libs
 COPY services services
 # The build dir is a cache mount so rebuilds are incremental; copy the binary out of it.
-RUN --mount=type=cache,target=/src/build \
+# sharing=locked: compose builds services in parallel, and two builds writing one tree corrupt it.
+RUN --mount=type=cache,target=/src/build,sharing=locked \
     cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo \
  && cmake --build build --target ${SERVICE} \
  && mkdir -p /out && cp build/services/${SERVICE}/${SERVICE} /out/app
@@ -46,7 +51,7 @@ FROM ubuntu:24.04 AS runtime
 ARG DEBIAN_FRONTEND=noninteractive
 # The -dev packages pull in the matching runtime libs without hard-coding sonames.
 RUN apt-get update && apt-get install -y --no-install-recommends \
-        ca-certificates librdkafka-dev libpqxx-dev libhiredis-dev libmongoc-dev \
+        ca-certificates librdkafka-dev libpqxx-dev libhiredis-dev libmongoc-dev libcpp-httplib-dev \
     && rm -rf /var/lib/apt/lists/*
 COPY --from=deps /usr/local/lib/ /usr/local/lib/
 RUN ldconfig

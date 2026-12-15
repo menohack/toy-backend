@@ -11,8 +11,15 @@ create() {
         --topic "$topic" --partitions "$partitions" --replication-factor 1 "$@"
 }
 
+HOUR_MS=3600000
+
 # M0
 create echo.ping 6
+
+# M1
+create gateway.inbound 6 --config retention.ms=$HOUR_MS   # replies: useless once the request times out
+create account.requests 6 --config retention.ms=$HOUR_MS  # carries passwords: keep on disk briefly
+create account.created 6
 
 echo "topics:"
 $KT --bootstrap-server "$BOOTSTRAP" --list

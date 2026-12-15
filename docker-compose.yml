@@ -1,11 +1,15 @@
-# Run from WSL:  docker compose up -d --build
-# Scale:         docker compose up -d --scale echo-pg=3 --scale echo-mongo=2
-# Topic UI:      docker compose --profile tools up -d console   ->  http://localhost:8080
+# Run from WSL:  docker compose up -d --build                      -> http://localhost:8000
+# Scale:         docker compose up -d --scale gateway=3 --scale account=2
+# M0 echo:       docker compose --profile echo up -d --build
+# Topic UI:      docker compose --profile tools up -d console        -> http://localhost:8080
 name: toy
 
 x-kafka-image: &kafka-image apache/kafka:3.9.1
 
+x-token-secret: &token-secret ${TOKEN_SECRET:-dev-only-secret-do-not-use-in-prod}
+
 x-echo: &echo
+  profiles: [echo]
   image: toy/echo:dev
   build:
     context: .
@@ -55,8 +59,53 @@ services:
     depends_on:
       kafka: { condition: service_healthy }
 
+  # ---------- edge ----------
+  lb:
+    image: haproxy:3.0
+    ports: ["8000:8000"]
+    volumes:
+      - ./infra/haproxy/haproxy.cfg:/usr/local/etc/haproxy/haproxy.cfg:ro
+    depends_on: [gateway]
+
+  gateway:
+    image: toy/gateway:dev
+    build:
+      context: .
+      args: { SERVICE: gateway }
+    restart: unless-stopped
+    environment:
+      TOKEN_SECRET: *token-secret
+    depends_on:
+      kafka-init: { condition: service_completed_successfully }
+
+  # ---------- account (M1) ----------
+  account-db:
+    image: postgres:17
+    environment:
+      POSTGRES_USER: toy
+      POSTGRES_PASSWORD: toy
+      POSTGRES_DB: account
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U toy -d account"]
+      interval: 2s
+      retries: 30
+
+  account:
+    image: toy/account:dev
+    build:
+      context: .
+      args: { SERVICE: account }
+    restart: unless-stopped
+    environment:
+      PG_URI: postgresql://toy:toy@account-db:5432/account
+      TOKEN_SECRET: *token-secret
+    depends_on:
+      kafka-init: { condition: service_completed_successfully }
+      account-db: { condition: service_healthy }
+
   # ---------- echo (M0): the same binary against each store ----------
   echo-pg-db:
+    profiles: [echo]
     image: postgres:17
     environment:
       POSTGRES_USER: toy
@@ -68,6 +117,7 @@ services:
       retries: 30
 
   echo-mongo-db:
+    profiles: [echo]
     image: mongo:8.0
     command: ["--replSet", "rs0", "--bind_ip_all"]
     healthcheck:
@@ -79,6 +129,7 @@ services:
       retries: 30
 
   echo-redis-db:
+    profiles: [echo]
     image: redis:7.4
     command: ["redis-server", "--appendonly", "yes", "--appendfsync", "everysec"]
     healthcheck:

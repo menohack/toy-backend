@@ -1,0 +1,148 @@
+// gateway (M1): the only thing clients talk to. HTTP + JSON in, Kafka requests out, replies back.
+// Stateless: any instance can serve any request; a load balancer (HAProxy) spreads clients across them.
+//
+//   POST /signup  {username, password}  -> account.signup   (201 {player_id, token})
+//   POST /login   {username, password}  -> account.login    (200 {player_id, token})
+//   GET  /me      Bearer token          -> account.get      (200 {player_id, username, created_at})
+//   GET  /healthz                       -> 200 once this instance can receive replies, else 503
+//
+// Tokens are verified here, locally; services trust the player_id the gateway puts in a request.
+
+#include <atomic>
+#include <chrono>
+#include <csignal>
+#include <thread>
+
+#include <httplib.h>
+#include <pthread.h>
+
+#include "rpc.hpp"
+#include "toy/auth/token.hpp"
+#include "toy/common/config.hpp"
+#include "toy/common/log.hpp"
+#include "toy/common/topics.hpp"
+
+using nlohmann::json;
+
+namespace {
+
+void send_json(httplib::Response& res, int status, const json& body) {
+    res.status = status;
+    res.set_content(body.dump(), "application/json");
+}
+
+// Publishes `request` and turns the reply's {"status", "body"} into the HTTP response.
+void forward(gateway::Rpc& rpc, httplib::Response& res, const std::string& topic, toy::Envelope request) {
+    res.set_header("X-Correlation-Id", request.correlation_id);
+    auto reply = rpc.call(topic, std::move(request));
+    if (!reply) return send_json(res, 504, {{"error", "upstream timeout"}});
+    send_json(res, reply->payload.value("status", 500), reply->payload.value("body", json::object()));
+}
+
+// Parses the JSON body, or answers 400 and returns nullopt.
+std::optional<json> json_body(const httplib::Request& req, httplib::Response& res) {
+    auto body = json::parse(req.body, nullptr, /*allow_exceptions=*/false);
+    if (body.is_discarded() || !body.is_object()) {
+        send_json(res, 400, {{"error", "body must be a JSON object"}});
+        return std::nullopt;
+    }
+    return body;
+}
+
+}  // namespace
+
+int main() {
+    sigset_t signals;
+    sigemptyset(&signals);
+    sigaddset(&signals, SIGINT);
+    sigaddset(&signals, SIGTERM);
+    pthread_sigmask(SIG_BLOCK, &signals, nullptr);
+
+    const auto brokers = toy::env("KAFKA_BROKERS", "kafka:9092");
+    const auto secret = toy::env_required("TOKEN_SECRET");
+    const auto port = toy::env_int("PORT", 8000);
+    const auto workers = toy::env_int("HTTP_WORKERS", 64);
+    const auto timeout = std::chrono::milliseconds(toy::env_int("REQUEST_TIMEOUT_MS", 5000));
+    const auto instance = toy::instance_id();
+    toy::log::info("gateway starting: instance={} port={}", instance, port);
+
+    toy::kafka::Producer producer(brokers, instance);
+    gateway::Rpc rpc(producer, instance, timeout);
+    std::atomic<bool> ready{false};
+
+    // Replies: a consumer group of one (unique group id), so this instance sees every reply on every
+    // partition; "latest" because replies from before this process started are useless.
+    std::jthread replies([&](std::stop_token st) {
+        toy::run_forever(st, "replies", [&](std::stop_token st) {
+            ready = false;
+            toy::kafka::Consumer consumer(brokers, "gateway-" + instance, instance, {toy::topics::kGatewayInbound},
+                                          {.offset_reset = "latest", .commit = false});
+            consumer.run(
+                st, [&](const toy::kafka::InMessage& m) { rpc.on_reply(toy::Envelope::parse(m.value)); },
+                [&] {
+                    // Not ready until partitions are assigned: a reply published before that would be
+                    // skipped by "latest" and its request would time out.
+                    if (!ready && consumer.assigned_partitions() > 0) {
+                        ready = true;
+                        toy::log::info("receiving replies: ready");
+                    }
+                });
+        });
+    });
+
+    httplib::Server http;
+    http.new_task_queue = [workers] { return new httplib::ThreadPool(workers); };
+    http.set_logger([](const httplib::Request& req, const httplib::Response& res) {
+        if (req.path != "/healthz") toy::log::info("{} {} -> {}", req.method, req.path, res.status);
+    });
+    http.set_exception_handler([](const httplib::Request&, httplib::Response& res, std::exception_ptr ep) {
+        try {
+            std::rethrow_exception(ep);
+        } catch (const std::exception& e) {
+            toy::log::error("request failed: {}", e.what());
+        }
+        send_json(res, 500, {{"error", "internal error"}});
+    });
+
+    http.Get("/healthz", [&](const httplib::Request&, httplib::Response& res) {
+        send_json(res, ready ? 200 : 503, {{"instance", instance}, {"ready", ready.load()}});
+    });
+
+    http.Post("/signup", [&](const httplib::Request& req, httplib::Response& res) {
+        auto body = json_body(req, res);
+        if (!body) return;
+        auto username = body->value("username", "");
+        forward(rpc, res, toy::topics::kAccountRequests,
+                toy::Envelope::make("account.signup", username,
+                                    {{"username", username}, {"password", body->value("password", "")}}));
+    });
+
+    http.Post("/login", [&](const httplib::Request& req, httplib::Response& res) {
+        auto body = json_body(req, res);
+        if (!body) return;
+        auto username = body->value("username", "");
+        forward(rpc, res, toy::topics::kAccountRequests,
+                toy::Envelope::make("account.login", username,
+                                    {{"username", username}, {"password", body->value("password", "")}}));
+    });
+
+    http.Get("/me", [&](const httplib::Request& req, httplib::Response& res) {
+        auto claims = toy::auth::verify_token(toy::auth::bearer(req.get_header_value("Authorization")), secret);
+        if (!claims) return send_json(res, 401, {{"error", "missing or invalid token"}});
+        forward(rpc, res, toy::topics::kAccountRequests,
+                toy::Envelope::make("account.get", claims->player_id, {{"player_id", claims->player_id}}));
+    });
+
+    std::jthread server([&] {
+        toy::log::set_thread_name("http");
+        if (!http.listen("0.0.0.0", port)) toy::log::error("could not listen on port {}", port);
+    });
+
+    int sig = 0;
+    sigwait(&signals, &sig);
+    toy::log::info("signal {}: stopping", sig);
+    http.stop();
+    server.join();
+    replies.request_stop();
+    return 0;
+}

@@ -2,7 +2,8 @@
 # M0 check: every store must receive every ping each store sent, exactly once.
 # Pauses all pingers (touches /tmp/pause in every echo container), waits for the counters to
 # converge, prints them, then resumes the pingers.
-#   usage (WSL, repo root): sh scripts/m0-check.sh [timeout_seconds]
+#   usage (WSL, repo root): docker compose --profile echo up -d --build
+#                           sh scripts/m0-check.sh [timeout_seconds]
 set -eu
 cd "$(dirname "$0")/.."
 

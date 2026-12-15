@@ -32,6 +32,11 @@ Envelope Envelope::caused_by(const Envelope& cause, std::string type, std::strin
     return e;
 }
 
+Envelope Envelope::reply(const Envelope& request, int status, nlohmann::json body) {
+    return caused_by(request, request.type + ".reply", request.reply_to.value_or(""),
+                     {{"status", status}, {"body", std::move(body)}});
+}
+
 std::string Envelope::dump() const {
     nlohmann::json j = {
         {"event_id", event_id},       {"type", type},

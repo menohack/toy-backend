@@ -26,6 +26,11 @@ struct Envelope {
     // An event caused by `cause`: keeps its correlation_id, sets causation_id to its event_id.
     static Envelope caused_by(const Envelope& cause, std::string type, std::string key, nlohmann::json payload);
 
+    // The reply to a request: type "<request type>.reply", causation_id = the request's event_id (the
+    // gateway matches on it), key = the request's reply_to (the gateway instance), so it can be
+    // published to topics::kGatewayInbound. Payload convention: {"status": <http>, "body": {...}}.
+    static Envelope reply(const Envelope& request, int status, nlohmann::json body);
+
     std::string dump() const;
     static Envelope parse(std::string_view json);  // throws on malformed input
 };
