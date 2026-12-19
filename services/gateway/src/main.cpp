@@ -12,7 +12,8 @@
 //   GET    /leaderboards/{mmr|xp|wins}?limit=N  -> leaderboard.get  (200 {top, me?})
 //   GET    /store/catalog                       -> store.catalog    (200 {discount_pct, items})
 //   POST   /store/orders  {item_id}             -> store.order.create (202 {order_id, price, status});
-//          safe to retry with the same "Idempotency-Key: <client-chosen, <= 64 chars>" header
+//          safe to retry with the same "Idempotency-Key: <client-chosen, <= 64 chars>" header;
+//          409 {order_id} if the player's previous order is still PENDING (one at a time)
 //   GET    /store/orders/{id}                   -> store.order.get  (200 {status: PENDING|COMPLETE|FAILED})
 //   GET    /liveops                             -> liveops.get      (200 {key: {value, until, active}})
 //   PUT    /admin/liveops/{key} {value, until?} -> liveops.set      (X-Admin-Key instead of a token)

@@ -8,6 +8,10 @@
 //      redelivered result changes nothing), outboxing store.order.completed.
 // The client polls GET /store/orders/{id}. No step can fail halfway: each is one local transaction
 // plus an outboxed message, so the saga only ever waits, it never needs compensating.
+// One purchase at a time per player (a unique index on PENDING orders), which lets the player's own
+// requests repair a lost message instead of a background poller: a POST or a poll that finds the
+// player's order PENDING for over PENDING_RESEND_AFTER_SECONDS (default 10) sends its command again.
+// Inventory is idempotent on order_id, so a resend never charges twice.
 //   consumes store.requests, inventory.changed (group "store"); liveops.config (every instance)
 //   produces inventory.commands, store.order.completed (via the outbox), replies
 
@@ -54,6 +58,7 @@ constexpr const char* kSchema = R"(
     CREATE INDEX IF NOT EXISTS orders_pending ON orders (created_at) WHERE status = 'PENDING';
     ALTER TABLE orders ADD COLUMN IF NOT EXISTS idem_key TEXT;
     CREATE UNIQUE INDEX IF NOT EXISTS orders_idem ON orders (player_id, idem_key) WHERE idem_key IS NOT NULL;
+    CREATE UNIQUE INDEX IF NOT EXISTS orders_one_pending ON orders (player_id) WHERE status = 'PENDING';
 )";
 
 long long sale_price(long long price, int discount_pct) {
@@ -62,8 +67,8 @@ long long sale_price(long long price, int discount_pct) {
 
 class Service {
 public:
-    Service(const std::string& uri, toy::kafka::Producer& producer, const toy::LiveConfig& config)
-        : db_(uri), producer_(producer), config_(config) {
+    Service(const std::string& uri, toy::kafka::Producer& producer, const toy::LiveConfig& config, int resend_after_s)
+        : db_(uri), producer_(producer), config_(config), resend_after_s_(resend_after_s) {
         toy::pg::migrate(db_, kSchema);
     }
 
@@ -109,6 +114,7 @@ private:
                 idem_key);
             if (!prior.empty()) {
                 auto p = prior[0];
+                resend_if_stale(tx, req, p[0].as<std::string>());
                 auto reply = p[1].as<std::string>() != item
                                  ? toy::Envelope::reply(req, 422, {{"error", "Idempotency-Key reused for another item"}})
                                  : toy::Envelope::reply(req, 202, {{"order_id", p[0].c_str()}, {"item_id", p[1].c_str()},
@@ -121,6 +127,19 @@ private:
         auto rows = tx.exec_params("SELECT price FROM catalog WHERE item_id = $1", item);
         if (rows.empty()) {
             toy::pg::outbox_insert(tx, topics::kGatewayInbound, toy::Envelope::reply(req, 404, {{"error", "no such item"}}));
+            return tx.commit();
+        }
+        // One purchase at a time per player. If the last one is still PENDING, don't start another: a
+        // stale one gets its command re-sent here (this request is the repair trigger), and the client
+        // is pointed at it. The unique index on PENDING orders is the backstop if two instances race:
+        // the INSERT below throws, the consumer retries the message, and this check then catches it.
+        auto open = tx.exec_params("SELECT order_id FROM orders WHERE player_id = $1 AND status = 'PENDING'", player);
+        if (!open.empty()) {
+            auto open_id = open[0][0].as<std::string>();
+            resend_if_stale(tx, req, open_id);
+            toy::pg::outbox_insert(tx, topics::kGatewayInbound,
+                                   toy::Envelope::reply(req, 409, {{"error", "another purchase is still pending"},
+                                                                   {"order_id", open_id}}));
             return tx.commit();
         }
         auto price = sale_price(rows[0][0].as<long long>(), discount());  // fixed at order time
@@ -167,6 +186,7 @@ private:
             "SELECT order_id, item_id, price, status, COALESCE(reason, '') FROM orders "
             "WHERE order_id = $1 AND player_id = $2",
             req.payload.value("order_id", ""), req.payload.value("player_id", ""));
+        if (!rows.empty()) resend_if_stale(tx, req, rows[0][0].as<std::string>());  // the client's poll repairs it
         tx.commit();
         if (rows.empty()) return reply_now(req, 404, {{"error", "no such order"}});
         json body = {{"order_id", rows[0][0].c_str()},
@@ -177,6 +197,28 @@ private:
         reply_now(req, 200, body);
     }
 
+    // Repairs a lost message. If the order is still PENDING after resend_after_s_ (its command or
+    // inventory's outcome never made it), outboxes the purchase command again. It is a *new* command
+    // (new event_id), so inventory's inbox doesn't swallow it; inventory's ledger is idempotent on
+    // order_id and repeats the first outcome without charging twice. Store only moves an order out of
+    // PENDING, so a late duplicate outcome changes nothing. updated_at doubles as "last sent", so a
+    // repeated poll doesn't resend again until another resend_after_s_ has passed.
+    void resend_if_stale(pqxx::work& tx, const toy::Envelope& cause, const std::string& order_id) {
+        auto rows = tx.exec_params(
+            "UPDATE orders SET updated_at = now() WHERE order_id = $1 AND status = 'PENDING' "
+            "AND updated_at < now() - make_interval(secs => $2::double precision) "
+            "RETURNING player_id, item_id, price",
+            order_id, resend_after_s_);
+        if (rows.empty()) return;
+        auto player = rows[0][0].as<std::string>();
+        toy::pg::outbox_insert(tx, topics::kInventoryCommands,
+                               toy::Envelope::caused_by(cause, "inventory.purchase", player,
+                                                        {{"order_id", order_id}, {"player_id", player},
+                                                         {"item_id", rows[0][1].as<std::string>()},
+                                                         {"price", rows[0][2].as<long long>()}}));
+        toy::log::warn("order {} still PENDING after {}s: resending its purchase command", order_id, resend_after_s_);
+    }
+
     void reply_now(const toy::Envelope& req, int status, json body) {
         auto reply = toy::Envelope::reply(req, status, std::move(body));
         producer_.produce_and_wait({{topics::kGatewayInbound, reply.key, reply.dump()}});
@@ -185,6 +227,7 @@ private:
     pqxx::connection db_;
     toy::kafka::Producer& producer_;
     const toy::LiveConfig& config_;
+    int resend_after_s_;
 };
 
 }  // namespace
@@ -213,7 +256,7 @@ int main() {
     });
     workers.emplace_back([&](std::stop_token st) {
         toy::run_forever(st, "consumer", [&](std::stop_token st) {
-            Service service(pg_uri, producer, config);
+            Service service(pg_uri, producer, config, toy::env_int("PENDING_RESEND_AFTER_SECONDS", 10));
             toy::kafka::Consumer consumer(brokers, "store", instance, {topics::kStoreRequests, topics::kInventoryChanged});
             toy::log::info("consuming {}, {}", topics::kStoreRequests, topics::kInventoryChanged);
             consumer.run(st, [&](const toy::kafka::InMessage& m) { service.handle(m); });

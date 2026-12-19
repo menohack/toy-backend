@@ -434,6 +434,17 @@ tools/botclient/    # simulated players: HTTP to the gateway, UDP to gameservers
       idempotency keys, a retry made a second order, and `m4-check` caught the shield bought twice.
       The inbox can't help, because a retry is a new request with a new `event_id`. Only a key from
       the client ties the two together.
+    - **A lost message is repaired by the player's next request, not by a poller.** The outbox deletes
+      a row once Kafka acks it, but with one broker and no fsync per message, an acked message can be
+      lost if the host crashes. That is rare, so there is no background job. Instead a player may have
+      only one PENDING order (a unique index), and any request that finds it PENDING for over
+      `PENDING_RESEND_AFTER_SECONDS` (10s default), a poll on the order or a new `POST /store/orders`,
+      sends its command again. A new `POST` while an order is pending gets `409` with that order's id.
+      The resend is a new command with a new `event_id`, so inventory's inbox doesn't swallow it.
+      Inventory's ledger (unique on `order_id`) repeats the first outcome instead of charging again.
+      Limits: a player who never comes back leaves the order PENDING (and `store.order.completed`
+      unsent). If the first attempt was refused for insufficient funds and that reply was lost, the
+      resend can succeed after the player earns more coins.
     - **A saga with no compensation.** Inventory's refusal and store's FAILED are ordinary outcomes,
       not rollbacks. Store never writes an order that inventory has to undo, because the only step
       that can say no (the balance check) runs first, and the debit happens in the same transaction.
