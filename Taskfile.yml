@@ -7,6 +7,9 @@ includes:
     flatten: true
     excludes: [default, check]
 
+vars:
+  PY: '{{if eq OS "windows"}}python{{else}}python3{{end}}'
+
 tasks:
   default:
     desc: List every task
@@ -18,3 +21,18 @@ tasks:
     desc: Fast tier - the gates only, until there is a unit test framework
     cmds:
       - task: lint
+
+  workspace:new:
+    desc: 'Make a worktree with its own isolated stack: task workspace:new -- <name>'
+    cmds:
+      - '{{.PY}} tools/workspace.py new {{.CLI_ARGS}}'
+
+  workspace:list:
+    desc: List this repository's worktrees, their stacks and gateway addresses
+    cmds:
+      - '{{.PY}} tools/workspace.py list'
+
+  workspace:remove:
+    desc: 'Delete a worktree with its stack, data, images and build cache: task workspace:remove -- <name>'
+    cmds:
+      - '{{.PY}} tools/workspace.py remove {{.CLI_ARGS}}'

@@ -12,7 +12,7 @@ TIMEOUT=${1:-60}
 
 echo_containers() {  # every replica of every echo service
     for s in echo-pg echo-mongo echo-redis; do
-        docker ps -q --filter label=com.docker.compose.project=toy --filter label=com.docker.compose.service=$s
+        docker compose ps -q "$s"
     done
 }
 pause()  { for c in $(echo_containers); do docker exec "$c" touch /tmp/pause; done; }

@@ -6,7 +6,7 @@
 set -eu
 cd "$(dirname "$0")/.."
 
-URL=${URL:-http://localhost:8000}
+URL=${URL:-http://$(docker compose port lb 8000)}
 BURST=${1:-200}
 RUN=r$(date +%s)          # username prefix for this run
 PW=correct-horse-battery
@@ -58,7 +58,7 @@ echo "  $events"
 [ "$events" -eq $((BURST + 1)) ] || { echo "FAIL expected $((BURST + 1)) account.created events"; fail=1; }
 
 echo "== requests served per gateway instance (whole log)"
-for c in $(docker ps --format '{{.Names}}' --filter label=com.docker.compose.service=gateway); do
+for c in $(docker compose ps --format '{{.Name}}' gateway); do
     echo "  $c: $(docker logs "$c" 2>&1 | grep -c ' -> ')"
 done
 
