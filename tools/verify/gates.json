@@ -5,5 +5,23 @@
   ],
   "tests": {
     "base_ref": "origin/master"
+  },
+  "settings_exempt": [
+    "stop_gate"
+  ],
+  "compose_env": {
+    "default_only": [
+      "ADVERTISE_ADDR",
+      "HEARTBEAT_TIMEOUT_MS",
+      "HTTP_WORKERS",
+      "JOIN_TIMEOUT_MS",
+      "KAFKA_BROKERS",
+      "PENDING_RESEND_AFTER_SECONDS",
+      "PING_INTERVAL_MS",
+      "PORT",
+      "QUEUE_TIMEOUT_S",
+      "REQUEST_TIMEOUT_MS",
+      "UDP_PORT"
+    ]
   }
 }

@@ -1,0 +1,80 @@
+{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Bash|PowerShell|Monitor|mcp__terminal__run_in_terminal",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 \"$CLAUDE_PROJECT_DIR/kit/tools/hooks/ask_first.py\"",
+            "timeout": 60,
+            "onFailure": "block"
+          }
+        ]
+      }
+    ],
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 \"$CLAUDE_PROJECT_DIR/tools/hooks/init_kit.py\"",
+            "timeout": 120
+          },
+          {
+            "type": "command",
+            "command": "python3 \"$CLAUDE_PROJECT_DIR/kit/tools/hooks/rules_loaded.py\"",
+            "timeout": 60
+          }
+        ]
+      }
+    ]
+  },
+  "permissions": {
+    "deny": [
+      "Read(./.env)",
+      "Read(./.env.*)"
+    ],
+    "ask": [
+      "Bash(apt install:*)",
+      "Bash(apt-get install:*)",
+      "Bash(sudo:*)",
+      "Bash(brew install:*)",
+      "Bash(pip install:*)",
+      "Bash(pip3 install:*)",
+      "Bash(python -m pip install:*)",
+      "Bash(python3 -m pip install:*)",
+      "Bash(uv pip install:*)",
+      "Bash(uv tool install:*)",
+      "Bash(pipx install:*)",
+      "Bash(npm install:*)",
+      "Bash(npm i:*)",
+      "Bash(pnpm add:*)",
+      "Bash(yarn add:*)",
+      "Bash(npx:*)",
+      "Bash(cargo install:*)",
+      "Bash(go install:*)",
+      "Bash(gem install:*)",
+      "Bash(dotnet tool install:*)",
+      "Bash(winget install:*)",
+      "Bash(choco install:*)",
+      "Bash(scoop install:*)",
+      "PowerShell(winget install:*)",
+      "PowerShell(choco install:*)",
+      "PowerShell(Install-Module:*)",
+      "PowerShell(Install-Package:*)",
+      "PowerShell(pip install:*)",
+      "PowerShell(npm install:*)",
+      "Bash(docker pull:*)",
+      "Bash(docker compose pull:*)",
+      "Bash(go get:*)",
+      "Bash(cargo add:*)",
+      "Bash(rustup:*)",
+      "Bash(git clone:*)",
+      "PowerShell(docker pull:*)",
+      "PowerShell(go get:*)",
+      "PowerShell(cargo install:*)",
+      "PowerShell(cargo add:*)"
+    ]
+  }
+}

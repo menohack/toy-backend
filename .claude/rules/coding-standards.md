@@ -34,7 +34,8 @@ Follow these rules even where nearby code doesn't. Converting existing code is i
   it and say why it is safe to continue. A Kafka handler that throws gets its message redelivered;
   make that a choice, not an accident.
 - **Config.** Environment variables only, read through `toy::env`, `toy::env_int` or
-  `toy::env_required`, with the default in code. Add every new variable to `docker-compose.yml`.
+  `toy::env_required`, with the default in code. Add every new variable to `docker-compose.yml`
+  (`verify:compose-env`).
 - **Logging.** `toy::log::info/warn/error` with `std::format` syntax; no `std::cout`/`printf`.
   Never log passwords, password hashes, tokens, admin keys or raw `account.requests` bodies.
 - **Input.** Validate client input in the service that owns it and reply `400` with a reason. Trust
