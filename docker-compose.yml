@@ -7,7 +7,12 @@
 # No `name:`: Compose then names the project after this directory, and the images and build cache below
 # are named after the project, so stacks in two worktrees share nothing. tools/workspace.py makes one.
 
-x-kafka-image: &kafka-image apache/kafka:3.9.1
+# Docker uses the digest and ignores the tag. To upgrade, change both:
+# docker buildx imagetools inspect <image>:<tag> prints the digest.
+x-kafka-image: &kafka-image apache/kafka:3.9.1@sha256:4ceccc577f03f51f6af8dbfda55194d0d892f4fa7913ffbded567ce3895622ed
+x-postgres-image: &postgres-image postgres:17@sha256:00bac32e99d4924150fa2a55aa5ae7ef0cea493b04f9484af55219ca20152a57
+x-mongo-image: &mongo-image mongo:8.0@sha256:409c6c0c62512e19f2b24460e17d5114ed147d555ef4b782d72c902cb816c81c
+x-redis-image: &redis-image redis:7.4@sha256:19f8c410eb398a34e767a57c9fd37cb9fb6e8c7b34439db8e8b856d861c10669
 
 x-build-cache: &build-cache toy-build-${COMPOSE_PROJECT_NAME}
 
@@ -15,7 +20,7 @@ x-token-secret: &token-secret ${TOKEN_SECRET:-dev-only-secret-do-not-use-in-prod
 
 # A service's own Redis: AOF, fsync every second (state must be rebuildable from Kafka, see DESIGN.md).
 x-redis: &redis
-  image: redis:7.4
+  image: *redis-image
   command: ["redis-server", "--appendonly", "yes", "--appendfsync", "everysec"]
   healthcheck:
     test: ["CMD", "redis-cli", "ping"]
@@ -26,7 +31,7 @@ x-redis: &redis
 # healthcheck initiates it on first run; set `hostname:` to the service name so the member address
 # that rs.initiate() records is one other containers can resolve.
 x-mongo: &mongo
-  image: mongo:8.0
+  image: *mongo-image
   command: ["--replSet", "rs0", "--bind_ip_all"]
   healthcheck:
     test: ["CMD", "mongosh", "--quiet", "--eval", "try { rs.status().ok } catch (e) { rs.initiate().ok }"]
@@ -84,7 +89,7 @@ services:
       kafka: { condition: service_healthy }
 
   console:
-    image: redpandadata/console:v2.8.5
+    image: redpandadata/console:v2.8.5@sha256:da36b5c659d0dfb61e838787bd7722d9389da900b2f5c274ccb40aec69be7fdc
     profiles: [tools]
     environment:
       KAFKA_BROKERS: kafka:9092
@@ -94,7 +99,7 @@ services:
 
   # ---------- edge ----------
   lb:
-    image: haproxy:3.0
+    image: haproxy:3.0@sha256:373cf9824183abde2c1410401257b4ed332dbdc1361e158081de3894c57c27c5
     ports: ["${LB_PORT:-8000}:8000"]
     volumes:
       - ./infra/haproxy/haproxy.cfg:/usr/local/etc/haproxy/haproxy.cfg:ro
@@ -114,7 +119,7 @@ services:
 
   # ---------- account (M1) ----------
   account-db:
-    image: postgres:17
+    image: *postgres-image
     environment:
       POSTGRES_USER: toy
       POSTGRES_PASSWORD: toy
@@ -201,7 +206,7 @@ services:
       profile-db: { condition: service_healthy }
 
   inventory-db:
-    image: postgres:17
+    image: *postgres-image
     environment:
       <<: *postgres-env
       POSTGRES_DB: inventory
@@ -256,7 +261,7 @@ services:
 
   # ---------- economy and live ops (M4) ----------
   store-db:
-    image: postgres:17
+    image: *postgres-image
     environment:
       <<: *postgres-env
       POSTGRES_DB: store
@@ -308,7 +313,7 @@ services:
   # ---------- echo (M0): the same binary against each store ----------
   echo-pg-db:
     profiles: [echo]
-    image: postgres:17
+    image: *postgres-image
     environment:
       POSTGRES_USER: toy
       POSTGRES_PASSWORD: toy
@@ -320,7 +325,7 @@ services:
 
   echo-mongo-db:
     profiles: [echo]
-    image: mongo:8.0
+    image: *mongo-image
     command: ["--replSet", "rs0", "--bind_ip_all"]
     healthcheck:
       # Also initiates the single-node replica set on first run (transactions and change streams need one).
@@ -332,7 +337,7 @@ services:
 
   echo-redis-db:
     profiles: [echo]
-    image: redis:7.4
+    image: *redis-image
     command: ["redis-server", "--appendonly", "yes", "--appendfsync", "everysec"]
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]

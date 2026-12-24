@@ -1,8 +1,7 @@
 {
   "issue_prefixes": [],
   "exempt_globs": [
-    "DESIGN.md",
-    "Dockerfile"
+    "DESIGN.md"
   ],
   "tests": {
     "base_ref": "origin/master"

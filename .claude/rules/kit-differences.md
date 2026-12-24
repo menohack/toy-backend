@@ -9,7 +9,6 @@
   before calling a change done.
 - Each service's `main.cpp` opens with a header comment, however rare comments are elsewhere.
 - There are no C++ unit tests, so no coverage or regression proof. `testing.md` says what stands in.
-- The Dockerfile's packages are not pinned by hash, and DESIGN.md is over the kit's line budget.
-  `tools/verify/gates.json` exempts both. *(Production would pin.)*
+- DESIGN.md is over the kit's line budget. `tools/verify/gates.json` exempts it.
 - A rule that would hold in any repo goes to the kit as a pull request from `kit/`, with nothing about
   this repo in it.
