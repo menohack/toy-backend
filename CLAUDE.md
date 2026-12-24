@@ -28,7 +28,7 @@ All builds happen inside Docker; there is no host toolchain. DESIGN.md "Running"
 ## Rules
 
 Topic rules in `.claude/rules/` load automatically: `architecture.md` (contracts that must never break),
-`testing.md`, `kit-differences.md` and, for C++, CMake and shell files, `coding-standards.md`.
+`testing.md` and `kit-differences.md` always, the C++ and shell rules with the files they cover.
 
 ## Working agreements
 
