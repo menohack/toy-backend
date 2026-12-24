@@ -3,7 +3,6 @@ paths:
   - "**/*.cpp"
   - "**/*.hpp"
   - "**/CMakeLists.txt"
-  - "**/*.sh"
 ---
 
 # Coding standards
@@ -12,8 +11,12 @@ Follow these rules even where nearby code doesn't. Converting existing code is i
 
 ## C++
 
-- **Standard and warnings.** C++26, as far as GCC 14 implements it. Code builds clean under
-  `-Wall -Wextra`, with no `-Wno-*`, pragma or cast added just to silence a warning.
+- **Compilers.** Everything compiles on clang, gcc and MSVC, so use only the C++26 that all three have. No
+  compiler extensions, and platform calls (sockets, signals) go behind one interface with a version per
+  platform. The latest clang is the default. *(Not met yet: the Dockerfile builds with GCC 14 only, and
+  the services use POSIX calls that MSVC lacks.)*
+- **Warnings.** Code builds clean under `-Wall -Wextra`, with no `-Wno-*`, pragma or cast added just to
+  silence a warning.
 - **Naming.** As in the C++ standard library: `snake_case` for everything, types, constants and enum
   values included. Template parameters are `PascalCase`, macros `ALL_CAPS`. Private members end in `_`.
 - **Namespaces.** Library code lives in `toy::<lib>` (`toy::kafka`, `toy::pg`). Service code lives in
@@ -52,9 +55,3 @@ Follow these rules even where nearby code doesn't. Converting existing code is i
 - One target per directory. Link `PRIVATE` unless the dependency appears in your public headers.
 - A new library or service is added with `add_subdirectory` in the root `CMakeLists.txt`, and a
   service also gets its entry in `docker-compose.yml`.
-
-## Shell scripts
-
-- POSIX `sh` (`#!/bin/sh`, `set -eu`), no bashisms: they run in WSL and in containers. LF endings.
-- Open with a comment giving the purpose and the usage line, like the `scripts/m*-check.sh` files.
-- Quote every expansion that could contain spaces. Clean up temp files.
