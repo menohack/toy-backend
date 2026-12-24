@@ -30,8 +30,9 @@ RUN git clone --depth 1 -b ${REDISPP_VERSION} https://github.com/sewenew/redis-p
  && rm -rf /tmp/redispp \
  && ldconfig
 
-# HTTP server for the gateway (M1). Separate layer so the driver builds above stay cached.
-RUN apt-get update && apt-get install -y --no-install-recommends libcpp-httplib-dev \
+# HTTP server for the gateway (M1), and GCC 14, the first with -std=c++26 (Ubuntu's default is 13).
+# Separate layer so the driver builds above stay cached.
+RUN apt-get update && apt-get install -y --no-install-recommends libcpp-httplib-dev g++-14 \
     && rm -rf /var/lib/apt/lists/*
 
 FROM deps AS build
@@ -43,8 +44,9 @@ COPY services services
 COPY tools tools
 # The build dir is a cache mount so rebuilds are incremental; copy the binary out of it.
 # sharing=locked: compose builds services in parallel, and two builds writing one tree corrupt it.
-RUN --mount=type=cache,target=/src/build,sharing=locked \
-    cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+# A build tree is tied to its compiler, so the cache id names it.
+RUN --mount=type=cache,id=build-gcc14,target=/src/build,sharing=locked \
+    cmake -S . -B build -G Ninja -DCMAKE_CXX_COMPILER=g++-14 -DCMAKE_BUILD_TYPE=RelWithDebInfo \
  && cmake --build build --target ${SERVICE} \
  && mkdir -p /out && cp build/bin/${SERVICE} /out/app
 
