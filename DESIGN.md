@@ -259,7 +259,8 @@ flowchart LR
 
 ## Tech stack
 
-- C++26 (GCC 14) and CMake, built inside Docker with no vcpkg. Ubuntu 24.04 packages provide most
+- C++26 and CMake, built inside Docker with no vcpkg. Clang 23 is the default compiler, and
+  `--build-arg COMPILER=g++-14` picks GCC. Ubuntu 24.04 packages provide most
   libraries; mongo-cxx-driver and redis-plus-plus are built from source in a cached `deps` stage.
   There's one root `Dockerfile`, and `--build-arg SERVICE=<name>` picks which service it builds.
 - Kafka client: librdkafka through its plain C++ API, wrapped in `libs/common/kafka`.

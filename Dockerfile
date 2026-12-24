@@ -30,13 +30,21 @@ RUN git clone --depth 1 -b ${REDISPP_VERSION} https://github.com/sewenew/redis-p
  && rm -rf /tmp/redispp \
  && ldconfig
 
-# HTTP server for the gateway (M1), and GCC 14, the first with -std=c++26 (Ubuntu's default is 13).
+# HTTP server for the gateway (M1), and the compilers: clang from LLVM's own archive, because Ubuntu's is
+# older, and GCC 14, the first with -std=c++26, whose standard library clang uses too.
 # Separate layer so the driver builds above stay cached.
-RUN apt-get update && apt-get install -y --no-install-recommends libcpp-httplib-dev g++-14 \
+ADD --checksum=sha256:8b2a587ffd672c4687e7581dad4b2f6c1bb2ad6b480cd9771ba2ff48e0b8c75d \
+    https://apt.llvm.org/llvm-snapshot.gpg.key /etc/apt/keyrings/llvm.asc
+RUN chmod 644 /etc/apt/keyrings/llvm.asc \
+    && echo "deb [signed-by=/etc/apt/keyrings/llvm.asc] https://apt.llvm.org/noble/ llvm-toolchain-noble-23 main" \
+        > /etc/apt/sources.list.d/llvm.list \
+    && apt-get update && apt-get install -y --no-install-recommends libcpp-httplib-dev g++-14 clang-23 \
     && rm -rf /var/lib/apt/lists/*
 
 FROM deps AS build
 ARG SERVICE
+# The other supported one is g++-14.
+ARG COMPILER=clang++-23
 WORKDIR /src
 COPY CMakeLists.txt ./
 COPY libs libs
@@ -44,11 +52,11 @@ COPY services services
 COPY tools tools
 # The build dir is a cache mount so rebuilds are incremental; copy the binary out of it.
 # sharing=locked: compose builds services in parallel, and two builds writing one tree corrupt it.
-# A build tree is tied to its compiler, so the cache id names it.
-RUN --mount=type=cache,id=build-gcc14,target=/src/build,sharing=locked \
-    cmake -S . -B build -G Ninja -DCMAKE_CXX_COMPILER=g++-14 -DCMAKE_BUILD_TYPE=RelWithDebInfo \
- && cmake --build build --target ${SERVICE} \
- && mkdir -p /out && cp build/bin/${SERVICE} /out/app
+# A build tree is tied to its compiler, so each compiler has its own.
+RUN --mount=type=cache,target=/src/build,sharing=locked \
+    cmake -S . -B build/${COMPILER} -G Ninja -DCMAKE_CXX_COMPILER=${COMPILER} -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+ && cmake --build build/${COMPILER} --target ${SERVICE} \
+ && mkdir -p /out && cp build/${COMPILER}/bin/${SERVICE} /out/app
 
 FROM ubuntu:24.04 AS runtime
 ARG DEBIAN_FRONTEND=noninteractive

@@ -12,8 +12,9 @@ Follow these rules even where nearby code doesn't. Converting existing code is i
 ## C++
 
 - **Compilers.** Everything compiles on clang and gcc, so use only the C++26 that both have, and no
-  compiler extensions. The latest clang is the default. *(Not met yet: the Dockerfile builds with GCC 14
-  only.)* Builds always run on Linux, in WSL, so POSIX calls are fine.
+  compiler extensions. Clang is the default; before calling a C++ change done, build with gcc too:
+  `docker compose build --build-arg COMPILER=g++-14`. Builds always run on Linux, in WSL, so POSIX
+  calls are fine.
 - **Warnings.** Code builds clean under `-Wall -Wextra`, with no `-Wno-*`, pragma or cast added just to
   silence a warning.
 - **Naming.** As in the C++ standard library: `snake_case` for everything, types, constants and enum
