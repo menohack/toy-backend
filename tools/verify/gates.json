@@ -1,9 +1,7 @@
 {
   "issue_prefixes": [],
   "exempt_globs": [
-    "DESIGN.md",
-    "scripts/*",
-    "infra/kafka/create-topics.sh"
+    "DESIGN.md"
   ],
   "tests": {
     "base_ref": "origin/master"

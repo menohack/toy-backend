@@ -1,5 +1,5 @@
 // telemetry (M3): taps the event topics and keeps raw events plus per-minute KPI rollups. MongoDB
-// stands in for a data warehouse; scripts/kpis.sh reads it the way a BI tool would.
+// stands in for a data warehouse; tools/kpis.py reads it the way a BI tool would.
 //   consumes a regex subscription over the *fact* topics (group "telemetry"; new matching topics are
 //            picked up automatically). Never requests or replies: they carry passwords and tokens.
 //   produces nothing
