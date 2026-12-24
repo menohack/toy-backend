@@ -35,5 +35,5 @@ task seems to need breaking one, stop and ask.
 
 - Events and schemas change as in the kit's [zero-downtime changes](../../kit/docs/microservices.md#zero-downtime-changes).
   A breaking event change gets a new envelope `version`.
-- A new topic is added to `infra/kafka/create-topics.sh` and `libs/common/include/toy/common/topics.hpp`.
+- A new topic is added to `libs/common/include/toy/common/topics.hpp`: its name, and its line in `all`.
 - A new service, topic or flow is added to DESIGN.md (services, graph, key flows) in the same change.

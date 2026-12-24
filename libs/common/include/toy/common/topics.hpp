@@ -1,8 +1,11 @@
 #pragma once
 
-// Every Kafka topic, in one place. Creation (partitions, retention) is in infra/kafka/create-topics.sh.
+// Every Kafka topic, in one place: its name and key here, its partitions and config in `all` below.
 
 namespace toy::topics {
+
+// echo -> echo: the pings of the store adapters' own test. Key = echo instance id.
+inline constexpr const char* echo_ping = "echo.ping";
 
 // Replies from services to gateways. Key = gateway instance id. Short retention: replies are useless
 // after the request times out.
@@ -44,5 +47,37 @@ inline constexpr const char* kStoreOrderCompleted = "store.order.completed";
 // liveops -> every instance of profile, store, matchmaking. Key = config key. Compacted, 1 partition:
 // the latest value of each key, in one total order. Read with toy::LiveConfig.
 inline constexpr const char* kLiveopsConfig = "liveops.config";
+
+struct topic {
+    const char* name;
+    int partitions = 6;
+    const char* config_name = nullptr;
+    const char* config_value = nullptr;
+};
+
+inline constexpr const char* one_hour_ms = "3600000";
+
+// What tools/create-topics creates. The broker creates no topic by itself, so one missing here does not exist.
+inline constexpr topic all[] = {
+    {echo_ping},
+    {kGatewayInbound, 6, "retention.ms", one_hour_ms},
+    {kAccountRequests, 6, "retention.ms", one_hour_ms},
+    {kAccountCreated},
+    {kMatchmakingRequests, 6, "retention.ms", one_hour_ms},
+    {kMatchFormed},
+    {kMatchAllocated},
+    {kMatchCompleted},
+    {kGameserverHeartbeat, 6, "retention.ms", one_hour_ms},
+    {kProfileRequests, 6, "retention.ms", one_hour_ms},
+    {kInventoryRequests, 6, "retention.ms", one_hour_ms},
+    {kLeaderboardRequests, 6, "retention.ms", one_hour_ms},
+    {kProfileUpdated, 6, "cleanup.policy", "compact"},
+    {kInventoryChanged},
+    {kStoreRequests, 6, "retention.ms", one_hour_ms},
+    {kLiveopsRequests, 6, "retention.ms", one_hour_ms},
+    {kInventoryCommands},
+    {kStoreOrderCompleted},
+    {kLiveopsConfig, 1, "cleanup.policy", "compact"},
+};
 
 }  // namespace toy::topics

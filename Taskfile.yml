@@ -22,6 +22,11 @@ tasks:
     cmds:
       - task: lint
 
+  kpis:
+    desc: 'Show telemetry per-minute KPIs: task kpis -- [minutes]'
+    cmds:
+      - '{{.PY}} tools/kpis.py {{.CLI_ARGS}}'
+
   workspace:new:
     desc: 'Make a worktree with its own isolated stack: task workspace:new -- <name>'
     cmds:

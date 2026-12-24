@@ -6,7 +6,7 @@
 //   consumer consumer group "echo-<store>" on echo.ping: inbox dedupe + counter "recv:<from>"++, atomically
 //   stats    logs the counters every 5s
 // Every store consumes every store's pings, so once traffic stops, for each pair of stores X and Y:
-//   X.recv:<Y> == Y.sent    (nothing lost, nothing double-counted). scripts/m0-check.sh checks this.
+//   X.recv:<Y> == Y.sent    (nothing lost, nothing double-counted). tests/m0_test.py checks this.
 
 #include <atomic>
 #include <csignal>
@@ -23,6 +23,7 @@
 #include "toy/common/config.hpp"
 #include "toy/common/kafka.hpp"
 #include "toy/common/log.hpp"
+#include "toy/common/topics.hpp"
 #include "toy/store/mongo.hpp"
 #include "toy/store/pg.hpp"
 #include "toy/store/redis.hpp"
@@ -30,7 +31,7 @@
 
 
 namespace {
-constexpr const char* kTopic = "echo.ping";
+constexpr const char* kTopic = toy::topics::echo_ping;
 constexpr const char* kPauseFile = "/tmp/pause";
 }  // namespace
 
@@ -84,7 +85,7 @@ int main() {
         toy::run_forever(st, "pinger", [&](std::stop_token st) {
             auto repo = make_repo();
             while (toy::sleep_for(st, interval)) {
-                if (std::filesystem::exists(kPauseFile)) continue;  // scripts/m0-check.sh pauses pings
+                if (std::filesystem::exists(kPauseFile)) continue;  // tests/m0_test.py pauses pings
                 auto ping = toy::Envelope::make(kTopic, instance,
                                                 {{"from_store", store}, {"from_instance", instance}, {"seq", ++seq}});
                 repo->record_ping_sent(kTopic, ping);

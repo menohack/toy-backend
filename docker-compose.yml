@@ -76,12 +76,12 @@ services:
       retries: 30
 
   kafka-init:
-    image: *kafka-image
+    image: toy/create-topics:${COMPOSE_PROJECT_NAME}
+    build:
+      context: .
+      args: { SERVICE: create-topics, BUILD_CACHE: *build-cache }
     depends_on:
       kafka: { condition: service_healthy }
-    volumes:
-      - ./infra/kafka/create-topics.sh:/create-topics.sh:ro
-    entrypoint: ["sh", "/create-topics.sh"]
 
   console:
     image: redpandadata/console:v2.8.5

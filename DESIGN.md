@@ -290,16 +290,16 @@ docker compose up -d --scale gateway=3 --scale account=2 \
     --scale matchmaking=2 --scale director=2 --scale gameserver=3 \
     --scale profile=2 --scale inventory=2 --scale leaderboard=2 --scale store=2   # more instances
 docker compose logs -f account                                # a service's logs
-sh scripts/m1-check.sh                                        # signup/login/me + burst, via the LB
-sh scripts/m2-check.sh [bots]                                 # ticket API + full match loop
-sh scripts/m3-check.sh [bots]                                 # read APIs, projections agree, ledgers balance
-sh scripts/m4-check.sh [bots]                                 # purchases, live ops, money adds up across services
+python3 tests/m1_test.py                                      # signup/login/me + burst (BURST=200), via the LB
+python3 tests/m2_test.py                                      # ticket API + full match loop (BOTS=40)
+python3 tests/m3_test.py                                      # read APIs, projections agree, ledgers balance
+python3 tests/m4_test.py                                      # purchases, live ops, money adds up across services
 curl -X PUT localhost:8000/admin/liveops/xp_multiplier -H "X-Admin-Key: dev-admin-key" \
      -d '{"value": 2, "until": "2026-12-31T23:59:59Z"}'   # start a double-XP event
-sh scripts/kpis.sh [minutes]                                  # telemetry's per-minute KPIs
+python3 tools/kpis.py [minutes]                               # telemetry's per-minute KPIs
 docker compose run --rm --build botclient --bots 200          # simulated players (inside the network)
 docker compose --profile echo up -d --build                   # M0 echo services (off by default)
-sh scripts/m0-check.sh                                        # outbox→Kafka→inbox, exactly once
+python3 tests/m0_test.py                                      # outbox→Kafka→inbox, exactly once
 docker compose --profile tools up -d console                  # topic browser on :8080
 docker compose --profile echo down -v                         # stop everything and wipe all data
 ```
@@ -321,7 +321,7 @@ python3 tools/workspace.py remove <name>    # stack, data, images, build cache a
   sharing a build cache could put one's code into the other's binaries. The price is a full compile
   for a workspace's first build.
 - **Free host ports.** `new` writes a `.env` that asks Docker for them, so only the main checkout uses
-  `:8000` and `:8080`. The check scripts ask Compose for their own stack's address;
+  `:8000` and `:8080`. The tests ask Compose for their own stack's address;
   `docker compose port lb 8000` prints it.
 - **Memory is the limit.** Every stack runs its own Kafka and stores: `docker compose stop` one that
   is idle.
@@ -337,10 +337,11 @@ libs/store-pg/      # pg wrapper + outbox relay (polling) + inbox
 libs/store-mongo/   # mongo wrapper + outbox relay (change stream) + inbox
 libs/store-redis/   # redis wrapper + Lua outbox/inbox + stream relay
 services/<name>/    # one dir per service: src/, CMakeLists.txt (the root Dockerfile builds it)
-infra/kafka/        # create-topics.sh: every topic, its partitions and config
 infra/haproxy/      # load balancer config for the gateway replicas
-scripts/            # checks and chaos helpers
+tests/              # end-to-end tests per milestone, run against the running stack
 tools/botclient/    # simulated players: HTTP to the gateway, UDP to gameservers
+tools/create-topics/  # creates every topic in topics.hpp; Compose runs it as kafka-init
+tools/kpis.py       # telemetry's per-minute KPIs
 tools/workspace.py  # a worktree with its own stack, per session
 ```
 
@@ -350,7 +351,7 @@ tools/workspace.py  # a worktree with its own stack, per session
   outbox→Kafka→inbox path. Run it once against each store (Postgres, MongoDB and Redis), so all three
   adapters are proven before any real service is built.
   - *How:* `services/echo` runs as `echo-pg`, `echo-mongo` and `echo-redis`. Each one pings through
-    its own outbox and consumes every store's pings through its inbox. `scripts/m0-check.sh` pauses
+    its own outbox and consumes every store's pings through its inbox. `tests/m0_test.py` pauses
     the pings and checks that each store received every ping exactly once.
   - *Result:* 7 instances (pg×3, mongo×2, redis×2) went through 9 `kill -9`/restart cycles under
     load. Every store still received every ping exactly once, and the inboxes skipped 381
@@ -360,7 +361,7 @@ tools/workspace.py  # a worktree with its own stack, per session
     redeliveries that follow are what the inbox exists for.
 - **M1 Login ✅** gateway + account; request/reply over Kafka.
   - *How:* clients reach HAProxy on `:8000`, which spreads requests across the gateways. Account
-    (Postgres) handles `account.signup`, `account.login` and `account.get`. `scripts/m1-check.sh`
+    (Postgres) handles `account.signup`, `account.login` and `account.get`. `tests/m1_test.py`
     covers the happy paths, the error paths (409, 400, 401, a tampered token), a burst of 200
     signups and 200 logins, and one `account.created` per signup.
   - *Result:* with gateway×3 and account×2, every check passed and the load balancer split requests
@@ -379,7 +380,7 @@ tools/workspace.py  # a worktree with its own stack, per session
   - *How:* two queues, `duel` (2 players) and `brawl` (4). The matcher sorts a queue by MMR and takes
     the first group whose spread the longest-waiting ticket accepts (50 MMR, +50 per second waited).
     MMR is a stable placeholder per player (800–1200) until profile publishes real MMR in M3.
-    `tools/botclient` plays as N players: signup, queue, poll, UDP join, result. `scripts/m2-check.sh`
+    `tools/botclient` plays as N players: signup, queue, poll, UDP join, result. `tests/m2_test.py`
     tests the ticket API, runs the bots, then checks that each match has exactly one
     `match.formed`, `match.allocated` and `match.completed`, and that director freed every slot.
   - *Result:* every check passed with gateway×3, matchmaking×2, director×2 and gameserver×3. With
@@ -410,7 +411,7 @@ tools/workspace.py  # a worktree with its own stack, per session
     `match.completed` applies XP, Elo MMR and coins (win 100, loss 30, a trophy for a win).
     `profile.updated` feeds leaderboard and matchmaking's MMR, which replaces M2's placeholder.
     New routes: `GET /profile`, `/inventory` and `/leaderboards/{mmr|xp|wins}`. Each bot now waits
-    until its profile and inventory show its match. `scripts/m3-check.sh` also checks that every
+    until its profile and inventory show its match. `tests/m3_test.py` also checks that every
     projection equals profile, every wallet equals its ledger, and telemetry has every match.
   - *Result:*
     - **Backfill for free.** New consumer groups start at `earliest`, so on first start profile and
@@ -441,7 +442,7 @@ tools/workspace.py  # a worktree with its own stack, per session
     (MongoDB) validates and stores config, then publishes it to the compacted, single-partition
     `liveops.config`. Every instance of profile, store and matchmaking follows that topic.
     Admins use `PUT /admin/liveops/{key}` with an `X-Admin-Key` header. Each bot now also buys a sword
-    (must complete) and a gold skin (must fail). `scripts/m4-check.sh` also tests a sale that ends on
+    (must complete) and a gold skin (must fail). `tests/m4_test.py` also tests a sale that ends on
     its own, a closed queue, and a double-XP run. It then checks that store's completed orders match
     inventory's purchase ledger row for row.
   - *Result:*
@@ -455,7 +456,7 @@ tools/workspace.py  # a worktree with its own stack, per session
       same `Idempotency-Key`, and none became a second purchase.
   - *Learned:*
     - **A 504 doesn't mean it failed.** The timed-out request is still in Kafka and will run. Before
-      idempotency keys, a retry made a second order, and `m4-check` caught the shield bought twice.
+      idempotency keys, a retry made a second order, and the M4 check caught the shield bought twice.
       The inbox can't help, because a retry is a new request with a new `event_id`. Only a key from
       the client ties the two together.
     - **A lost message is repaired by the player's next request, not by a poller.** The outbox deletes
