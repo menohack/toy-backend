@@ -5,7 +5,7 @@ includes:
     taskfile: kit/Taskfile.yml
     dir: kit
     flatten: true
-    excludes: [default, check]
+    excludes: [default, check, presubmit]
 
 vars:
   PY: '{{if eq OS "windows"}}python{{else}}python3{{end}}'
@@ -21,6 +21,11 @@ tasks:
     desc: Fast tier - the gates only, until there is a unit test framework
     cmds:
       - task: lint
+
+  presubmit:
+    desc: Everything a push needs - the gates, every image, the end-to-end tests. Needs Docker, so run the script itself in WSL
+    cmds:
+      - '{{.PY}} tools/presubmit.py'
 
   kpis:
     desc: 'Show telemetry per-minute KPIs: task kpis -- [minutes]'

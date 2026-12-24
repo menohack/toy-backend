@@ -5,8 +5,10 @@
   run directly in WSL, not through `task`: they work only where Docker is reachable.
 - The dev container is the kit's. It holds the gates' tools only: the C++ toolchain is in the root
   `Dockerfile`, and Docker is not reachable from inside the container.
-- The Stop hook is not installed, because sessions run outside the container. Run `task check` in it
-  before calling a change done.
+- `.claude/settings.json` is the kit's, except the Stop hook: that needs `task`, and sessions run
+  outside the container. Run `task check` in it before calling a change done.
+- `task presubmit` is this repo's own `tools/presubmit.py`. It needs Docker, so run the script itself
+  in WSL, or on Windows with `python`. The pre-push hook refuses content that has not passed it.
 - Each service's `main.cpp` opens with a header comment, however rare comments are elsewhere.
 - There are no C++ unit tests, so no coverage or regression proof. `testing.md` says what stands in.
 - DESIGN.md is over the kit's line budget. `tools/verify/gates.json` exempts it.
