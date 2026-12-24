@@ -3,9 +3,13 @@
 # Bots:          docker compose run --rm --build botclient --bots 40
 # M0 echo:       docker compose --profile echo up -d --build
 # Topic UI:      docker compose --profile tools up -d console        -> http://localhost:8080
-name: toy
+#
+# No `name:`: Compose then names the project after this directory, and the images and build cache below
+# are named after the project, so stacks in two worktrees share nothing. tools/workspace.py makes one.
 
 x-kafka-image: &kafka-image apache/kafka:3.9.1
+
+x-build-cache: &build-cache toy-build-${COMPOSE_PROJECT_NAME}
 
 x-token-secret: &token-secret ${TOKEN_SECRET:-dev-only-secret-do-not-use-in-prod}
 
@@ -39,10 +43,10 @@ x-service-deps: &service-deps
 
 x-echo: &echo
   profiles: [echo]
-  image: toy/echo:dev
+  image: toy/echo:${COMPOSE_PROJECT_NAME}
   build:
     context: .
-    args: { SERVICE: echo }
+    args: { SERVICE: echo, BUILD_CACHE: *build-cache }
   restart: unless-stopped
   depends_on: &echo-deps
     kafka-init: { condition: service_completed_successfully }
@@ -84,23 +88,23 @@ services:
     profiles: [tools]
     environment:
       KAFKA_BROKERS: kafka:9092
-    ports: ["8080:8080"]
+    ports: ["${CONSOLE_PORT:-8080}:8080"]
     depends_on:
       kafka: { condition: service_healthy }
 
   # ---------- edge ----------
   lb:
     image: haproxy:3.0
-    ports: ["8000:8000"]
+    ports: ["${LB_PORT:-8000}:8000"]
     volumes:
       - ./infra/haproxy/haproxy.cfg:/usr/local/etc/haproxy/haproxy.cfg:ro
     depends_on: [gateway]
 
   gateway:
-    image: toy/gateway:dev
+    image: toy/gateway:${COMPOSE_PROJECT_NAME}
     build:
       context: .
-      args: { SERVICE: gateway }
+      args: { SERVICE: gateway, BUILD_CACHE: *build-cache }
     restart: unless-stopped
     environment:
       TOKEN_SECRET: *token-secret
@@ -121,10 +125,10 @@ services:
       retries: 30
 
   account:
-    image: toy/account:dev
+    image: toy/account:${COMPOSE_PROJECT_NAME}
     build:
       context: .
-      args: { SERVICE: account }
+      args: { SERVICE: account, BUILD_CACHE: *build-cache }
     restart: unless-stopped
     environment:
       PG_URI: postgresql://toy:toy@account-db:5432/account
@@ -138,10 +142,10 @@ services:
     <<: *redis
 
   matchmaking:
-    image: toy/matchmaking:dev
+    image: toy/matchmaking:${COMPOSE_PROJECT_NAME}
     build:
       context: .
-      args: { SERVICE: matchmaking }
+      args: { SERVICE: matchmaking, BUILD_CACHE: *build-cache }
     restart: unless-stopped
     environment:
       REDIS_URI: tcp://matchmaking-db:6379
@@ -154,10 +158,10 @@ services:
     <<: *redis
 
   director:
-    image: toy/director:dev
+    image: toy/director:${COMPOSE_PROJECT_NAME}
     build:
       context: .
-      args: { SERVICE: director }
+      args: { SERVICE: director, BUILD_CACHE: *build-cache }
     restart: unless-stopped
     environment:
       REDIS_URI: tcp://director-db:6379
@@ -168,10 +172,10 @@ services:
   # No store and no published ports: clients reach it on its container address (UDP 7777), which it
   # advertises in its heartbeat. Production would use a fleet manager that assigns public ports.
   gameserver:
-    image: toy/gameserver:dev
+    image: toy/gameserver:${COMPOSE_PROJECT_NAME}
     build:
       context: .
-      args: { SERVICE: gameserver }
+      args: { SERVICE: gameserver, BUILD_CACHE: *build-cache }
     restart: unless-stopped
     environment:
       CAPACITY: 8
@@ -184,10 +188,10 @@ services:
     hostname: profile-db
 
   profile:
-    image: toy/profile:dev
+    image: toy/profile:${COMPOSE_PROJECT_NAME}
     build:
       context: .
-      args: { SERVICE: profile }
+      args: { SERVICE: profile, BUILD_CACHE: *build-cache }
     restart: unless-stopped
     environment:
       MONGO_URI: mongodb://profile-db:27017/?replicaSet=rs0
@@ -207,10 +211,10 @@ services:
       retries: 30
 
   inventory:
-    image: toy/inventory:dev
+    image: toy/inventory:${COMPOSE_PROJECT_NAME}
     build:
       context: .
-      args: { SERVICE: inventory }
+      args: { SERVICE: inventory, BUILD_CACHE: *build-cache }
     restart: unless-stopped
     environment:
       PG_URI: postgresql://toy:toy@inventory-db:5432/inventory
@@ -222,10 +226,10 @@ services:
     <<: *redis
 
   leaderboard:
-    image: toy/leaderboard:dev
+    image: toy/leaderboard:${COMPOSE_PROJECT_NAME}
     build:
       context: .
-      args: { SERVICE: leaderboard }
+      args: { SERVICE: leaderboard, BUILD_CACHE: *build-cache }
     restart: unless-stopped
     environment:
       REDIS_URI: tcp://leaderboard-db:6379
@@ -238,10 +242,10 @@ services:
     hostname: telemetry-db
 
   telemetry:
-    image: toy/telemetry:dev
+    image: toy/telemetry:${COMPOSE_PROJECT_NAME}
     build:
       context: .
-      args: { SERVICE: telemetry }
+      args: { SERVICE: telemetry, BUILD_CACHE: *build-cache }
     restart: unless-stopped
     environment:
       MONGO_URI: mongodb://telemetry-db:27017/?replicaSet=rs0
@@ -262,10 +266,10 @@ services:
       retries: 30
 
   store:
-    image: toy/store:dev
+    image: toy/store:${COMPOSE_PROJECT_NAME}
     build:
       context: .
-      args: { SERVICE: store }
+      args: { SERVICE: store, BUILD_CACHE: *build-cache }
     restart: unless-stopped
     environment:
       PG_URI: postgresql://toy:toy@store-db:5432/store
@@ -278,10 +282,10 @@ services:
     hostname: liveops-db
 
   liveops:
-    image: toy/liveops:dev
+    image: toy/liveops:${COMPOSE_PROJECT_NAME}
     build:
       context: .
-      args: { SERVICE: liveops }
+      args: { SERVICE: liveops, BUILD_CACHE: *build-cache }
     restart: unless-stopped
     environment:
       MONGO_URI: mongodb://liveops-db:27017/?replicaSet=rs0
@@ -294,10 +298,10 @@ services:
   # No depends_on: `compose run` would reconcile lb's dependencies and scale the gateways back to 1.
   botclient:
     profiles: [tools]
-    image: toy/botclient:dev
+    image: toy/botclient:${COMPOSE_PROJECT_NAME}
     build:
       context: .
-      args: { SERVICE: botclient }
+      args: { SERVICE: botclient, BUILD_CACHE: *build-cache }
     environment:
       GATEWAY_URL: http://lb:8000
 

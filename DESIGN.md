@@ -304,6 +304,28 @@ docker compose --profile tools up -d console                  # topic browser on
 docker compose --profile echo down -v                         # stop everything and wipe all data
 ```
 
+### Several stacks at once
+
+Each session works in its own workspace: a git worktree in `.claude/worktrees/<name>` with its own
+stack. From WSL, or from Windows with `python`, at the repo root:
+
+```
+python3 tools/workspace.py new <name>       # branch claude/<name> off origin/master, or prepare an existing worktree
+python3 tools/workspace.py list             # every worktree, its containers and its gateway's address
+python3 tools/workspace.py remove <name>    # stack, data, images, build cache and worktree; the branch stays
+```
+
+- **Isolated by the directory.** Compose names the project after the directory, which separates
+  containers, networks and volumes. Images are `toy/<service>:<project>`.
+- **One build tree per project.** ninja decides what to rebuild by timestamp, so two checkouts
+  sharing a build cache could put one's code into the other's binaries. The price is a full compile
+  for a workspace's first build.
+- **Free host ports.** `new` writes a `.env` that asks Docker for them, so only the main checkout uses
+  `:8000` and `:8080`. The check scripts ask Compose for their own stack's address;
+  `docker compose port lb 8000` prints it.
+- **Memory is the limit.** Every stack runs its own Kafka and stores: `docker compose stop` one that
+  is idle.
+
 ## Repo layout
 
 ```
@@ -319,6 +341,7 @@ infra/kafka/        # create-topics.sh: every topic, its partitions and config
 infra/haproxy/      # load balancer config for the gateway replicas
 scripts/            # checks and chaos helpers
 tools/botclient/    # simulated players: HTTP to the gateway, UDP to gameservers
+tools/workspace.py  # a worktree with its own stack, per session
 ```
 
 ## Milestones

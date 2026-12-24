@@ -52,8 +52,10 @@ COPY services services
 COPY tools tools
 # The build dir is a cache mount so rebuilds are incremental; copy the binary out of it.
 # sharing=locked: compose builds services in parallel, and two builds writing one tree corrupt it.
-# A build tree is tied to its compiler, so each compiler has its own.
-RUN --mount=type=cache,target=/src/build,sharing=locked \
+# A build tree is tied to its compiler, so each compiler has its own, and to its checkout: ninja compares
+# timestamps, so one tree shared by two checkouts would link one's objects into the other's binaries.
+ARG BUILD_CACHE=toy-build
+RUN --mount=type=cache,id=${BUILD_CACHE},target=/src/build,sharing=locked \
     cmake -S . -B build/${COMPILER} -G Ninja -DCMAKE_CXX_COMPILER=${COMPILER} -DCMAKE_BUILD_TYPE=RelWithDebInfo \
  && cmake --build build/${COMPILER} --target ${SERVICE} \
  && mkdir -p /out && cp build/${COMPILER}/bin/${SERVICE} /out/app

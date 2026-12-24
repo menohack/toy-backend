@@ -8,7 +8,7 @@
 set -eu
 cd "$(dirname "$0")/.."
 
-URL=${URL:-http://localhost:8000}
+URL=${URL:-http://$(docker compose port lb 8000)}
 BOTS=${1:-40}
 RUN=p$(date +%s)
 fail=0

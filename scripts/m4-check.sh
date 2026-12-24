@@ -10,7 +10,7 @@
 set -eu
 cd "$(dirname "$0")/.."
 
-URL=${URL:-http://localhost:8000}
+URL=${URL:-http://$(docker compose port lb 8000)}
 ADMIN_KEY=${ADMIN_KEY:-dev-admin-key}
 BOTS=${1:-40}
 RUN=s$(date +%s)
