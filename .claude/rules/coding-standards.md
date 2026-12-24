@@ -11,10 +11,9 @@ Follow these rules even where nearby code doesn't. Converting existing code is i
 
 ## C++
 
-- **Compilers.** Everything compiles on clang, gcc and MSVC, so use only the C++26 that all three have. No
-  compiler extensions, and platform calls (sockets, signals) go behind one interface with a version per
-  platform. The latest clang is the default. *(Not met yet: the Dockerfile builds with GCC 14 only, and
-  the services use POSIX calls that MSVC lacks.)*
+- **Compilers.** Everything compiles on clang and gcc, so use only the C++26 that both have, and no
+  compiler extensions. The latest clang is the default. *(Not met yet: the Dockerfile builds with GCC 14
+  only.)* Builds always run on Linux, in WSL, so POSIX calls are fine.
 - **Warnings.** Code builds clean under `-Wall -Wextra`, with no `-Wno-*`, pragma or cast added just to
   silence a warning.
 - **Naming.** As in the C++ standard library: `snake_case` for everything, types, constants and enum
