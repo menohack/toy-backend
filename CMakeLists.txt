@@ -2,10 +2,9 @@ cmake_minimum_required(VERSION 3.25)
 project(toy-backend LANGUAGES CXX)
 
 # A plain flag, because Ubuntu 24.04's CMake rejects CMAKE_CXX_STANDARD 26 for GCC (3.28; it needs 3.30).
-add_compile_options(-std=c++26)
+add_compile_options(-std=c++26 -Wall -Wextra -Wno-unused-parameter)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
-set(CMAKE_RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)  # the Dockerfile copies build/bin/<target>
-add_compile_options(-Wall -Wextra -Wno-unused-parameter)
+set(CMAKE_RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)  # the Dockerfile copies bin/<target>
 
 find_package(Threads REQUIRED)
 find_package(PkgConfig REQUIRED)
