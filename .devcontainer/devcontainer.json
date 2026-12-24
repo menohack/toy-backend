@@ -1,0 +1,5 @@
+{
+  "name": "toy-backend",
+  "build": { "dockerfile": "../kit/.devcontainer/Dockerfile" },
+  "remoteUser": "dev"
+}

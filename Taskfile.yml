@@ -1,0 +1,20 @@
+version: '3'
+
+includes:
+  kit:
+    taskfile: kit/Taskfile.yml
+    dir: kit
+    flatten: true
+    excludes: [default, check]
+
+tasks:
+  default:
+    desc: List every task
+    silent: true
+    cmds:
+      - task --list
+
+  check:
+    desc: Fast tier - the gates only, until there is a unit test framework
+    cmds:
+      - task: lint
