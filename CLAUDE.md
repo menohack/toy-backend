@@ -3,7 +3,7 @@
 
 # toy-backend
 
-A toy online-game backend: C++20 microservices that talk through Kafka, each owning its own
+A toy online-game backend: C++26 microservices that talk through Kafka, each owning its own
 Postgres, MongoDB or Redis store, run under Docker Compose in WSL. It exists to learn how such a
 system fits together, scales and fails. **DESIGN.md is the north star**; read the relevant section,
 and the service's `main.cpp` header comment, before changing anything.

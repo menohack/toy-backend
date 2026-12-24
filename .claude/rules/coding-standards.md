@@ -8,14 +8,14 @@ paths:
 
 # Coding standards
 
-Match the code around you first; these rules write down what the codebase already does.
+Follow these rules even where nearby code doesn't. Converting existing code is its own change.
 
 ## C++
 
-- **Standard and warnings.** C++20. Code builds clean under `-Wall -Wextra`, with no `-Wno-*`,
-  pragma or cast added just to silence a warning.
-- **Naming.** `snake_case` for functions, variables, namespaces and files; `PascalCase` for types;
-  `kPascalCase` for constants; members end in `_`; enum values are lowercase (`Level::info`).
+- **Standard and warnings.** C++26, as far as GCC 14 implements it. Code builds clean under
+  `-Wall -Wextra`, with no `-Wno-*`, pragma or cast added just to silence a warning.
+- **Naming.** As in the C++ standard library: `snake_case` for everything, types, constants and enum
+  values included. Template parameters are `PascalCase`, macros `ALL_CAPS`. Private members end in `_`.
 - **Namespaces.** Library code lives in `toy::<lib>` (`toy::kafka`, `toy::pg`). Service code lives in
   an anonymous namespace in `main.cpp`, or in a namespace named after the service (`matchmaking::`)
   when split into its own files. Close with `}  // namespace <name>`.
