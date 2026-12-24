@@ -262,6 +262,8 @@ flowchart LR
 - C++26 and CMake, built inside Docker with no vcpkg. Clang 23 is the default compiler, and
   `--build-arg COMPILER=g++-14` picks GCC. Ubuntu 24.04 packages provide most
   libraries; mongo-cxx-driver and redis-plus-plus are built from source in a cached `deps` stage.
+  All of the build's inputs are pinned: packages come from Ubuntu's snapshot archive at a fixed time,
+  and the rest is pinned by hash or commit.
   There's one root `Dockerfile`, and `--build-arg SERVICE=<name>` picks which service it builds.
 - Kafka client: librdkafka through its plain C++ API, wrapped in `libs/common/kafka`.
 - Stores: libpqxx (Postgres), mongo-cxx-driver (MongoDB), redis-plus-plus (Redis, built on hiredis).
