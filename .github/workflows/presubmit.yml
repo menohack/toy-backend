@@ -28,9 +28,9 @@ jobs:
           git checkout --detach "$GITHUB_SHA"
           git submodule update --init
       - run: python3 tools/presubmit.py
-      - name: Show the services' last output and the disk space
+      - name: Show the services' output and the disk space
         if: failure()
         run: |
           docker compose --profile echo ps --all
-          docker compose --profile echo logs --timestamps --tail 200
+          docker compose --profile echo logs --timestamps
           df -h /
