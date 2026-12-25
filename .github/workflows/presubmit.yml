@@ -1,0 +1,36 @@
+# Runs tools/presubmit.py, the same command a developer runs, on a clean machine.
+# The branch rule on master requires the job by its name, so renaming the job means changing the rule too.
+name: presubmit
+
+on:
+  pull_request:
+  push:
+    branches: [master]
+
+permissions:
+  contents: read
+
+# A new push to a pull request replaces its running check. Every commit on master gets its own.
+concurrency:
+  group: presubmit-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: true
+
+jobs:
+  presubmit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      # Plain git, so the check runs no action from the marketplace. It needs both repositories to be public.
+      - name: Check out the commit, its submodule and the history the gates compare with
+        run: |
+          git clone --no-checkout "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" .
+          git fetch origin "$GITHUB_SHA"
+          git checkout --detach "$GITHUB_SHA"
+          git submodule update --init
+      - run: python3 tools/presubmit.py
+      - name: Show the services' last output and the disk space
+        if: failure()
+        run: |
+          docker compose --profile echo ps --all
+          docker compose --profile echo logs --timestamps --tail 200
+          df -h /
