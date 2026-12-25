@@ -272,7 +272,10 @@ flowchart LR
   while it waits for its Kafka reply: simple, but it caps concurrency. Boost.Beast with async waits
   would remove the cap.
 - Load balancer: HAProxy in front of the gateways. It finds the replicas through Docker DNS and
-  health-checks `/healthz`.
+  health-checks `/healthz`. A cpp-httplib worker belongs to one connection until it closes, idle or
+  not, so HAProxy closes each gateway connection after its response and sends a gateway at most 60
+  requests at once. The rest wait in HAProxy for up to 10s, then get `503`. The spare workers answer
+  the health check: without one, a busy gateway looks dead and leaves the rotation.
 - UDP at the gameserver: plain POSIX sockets, one text line per datagram. One thread receives
   packets and advances the matches.
 - One binary per target in `build/bin/`, which the Dockerfile copies out. botclient (`tools/`)
@@ -366,7 +369,8 @@ tools/workspace.py  # a worktree with its own stack, per session
   - *How:* clients reach HAProxy on `:8000`, which spreads requests across the gateways. Account
     (Postgres) handles `account.signup`, `account.login` and `account.get`. `tests/m1_test.py`
     covers the happy paths, the error paths (409, 400, 401, a tampered token), a burst of 200
-    signups and 200 logins, and one `account.created` per signup.
+    signups and 200 logins, one `account.created` per signup, and more open connections than the
+    gateways have workers.
   - *Result:* with gateway×3 and account×2, every check passed and the load balancer split requests
     evenly (773/773/765). Login latency was about 90ms p50 and 240ms p95 at 25 concurrent clients.
     Most of that is queueing behind the PBKDF2 hash, which each account instance computes one login
