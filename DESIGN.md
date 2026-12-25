@@ -340,6 +340,7 @@ libs/store-mongo/   # mongo wrapper + outbox relay (change stream) + inbox
 libs/store-redis/   # redis wrapper + Lua outbox/inbox + stream relay
 services/<name>/    # one dir per service: src/, CMakeLists.txt (the root Dockerfile builds it)
 infra/haproxy/      # load balancer config for the gateway replicas
+.github/workflows/  # CI: tools/presubmit.py on every pull request and on master
 tests/              # end-to-end tests per milestone, run against the running stack
 tools/botclient/    # simulated players: HTTP to the gateway, UDP to gameservers
 tools/create-topics/  # creates every topic in topics.hpp; Compose runs it as kafka-init
