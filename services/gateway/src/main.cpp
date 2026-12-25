@@ -96,6 +96,7 @@ int main() {
     const auto secret = toy::env_required("TOKEN_SECRET");
     const auto admin_key = toy::env("ADMIN_KEY");
     const auto port = toy::env_int("PORT", 8000);
+    // Above the load balancer's maxconn (infra/haproxy/haproxy.cfg), so a worker is always free for /healthz.
     const auto workers = toy::env_int("HTTP_WORKERS", 64);
     const auto timeout = std::chrono::milliseconds(toy::env_int("REQUEST_TIMEOUT_MS", 5000));
     const auto instance = toy::instance_id();

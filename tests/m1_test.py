@@ -4,11 +4,15 @@ More instances: docker compose up -d --build --scale gateway=3 --scale account=2
 """
 from __future__ import annotations
 
+import http.client
+import time
 import unittest
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 
 import stack
+
+HTTP_WORKERS = 64  # the gateway's default
 
 
 def credentials(username: str, password: str = stack.PASSWORD) -> dict[str, str]:
@@ -78,6 +82,35 @@ class Burst(unittest.TestCase):
                   for c in stack.docker("compose", "ps", "-q", "gateway").stdout.split()}
         print(f"requests served per gateway instance: {list(served.values())}")
         self.assertTrue(served and all(served.values()), f"an instance the load balancer never used: {served}")
+
+
+class KeepAlive(unittest.TestCase):
+    def test_more_open_connections_than_gateway_workers_are_all_served(self):
+        token = stack.signup(stack.run_id("k"))
+        gateways = len(stack.docker("compose", "ps", "-q", "gateway").stdout.split())
+        clients = gateways * HTTP_WORKERS * 3 // 2
+        address = stack.gateway_url().removeprefix("http://")
+        start = time.monotonic()
+
+        def client(_: int) -> Counter[int]:
+            """Asks at the same moments as every other client, so the requests overlap, and keeps its connection open between them."""
+            statuses: Counter[int] = Counter()
+            connection = http.client.HTTPConnection(address, timeout=30)
+            try:
+                # Longer than two health checks take to time out, which is when the load balancer drops a gateway.
+                for second in range(0, 13, 3):
+                    time.sleep(max(0, start + second - time.monotonic()))
+                    connection.request("GET", "/me", headers={"Authorization": f"Bearer {token}"})
+                    with connection.getresponse() as reply:
+                        reply.read()
+                        statuses[reply.status] += 1
+            finally:
+                connection.close()
+            return statuses
+
+        with ThreadPoolExecutor(clients) as pool:
+            total = sum(pool.map(client, range(clients)), Counter())
+        self.assertEqual(total, {200: clients * 5}, f"{clients} clients, {gateways} gateways")
 
 
 if __name__ == "__main__":
