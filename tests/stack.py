@@ -74,8 +74,8 @@ def redis(service: str, *commands: str) -> list[str]:
 
 
 def pairs(lines: list[str]) -> dict[str, str]:
-    """A redis hash or scored set, which arrives as alternating names and values."""
-    return dict(zip(lines[::2], lines[1::2], strict=True))
+    """A redis hash or scored set, which arrives as alternating names and values. redis-cli prints an empty one as one blank line."""
+    return {} if lines == [""] else dict(zip(lines[::2], lines[1::2], strict=True))
 
 
 def poll(read: Callable[[], T], accept: Callable[[T], bool], timeout_s: float = 15, interval_s: float = 0.2) -> T:
@@ -153,6 +153,7 @@ def events(*topics: str) -> list[dict]:
 
 def run_bots(*args: str) -> BotRun:
     docker("compose", "--profile", "tools", "build", "-q", "botclient")
+    gateway_url()  # returns once a gateway is ready: Compose only waits for it to run
     proc = docker("compose", "run", "--rm", "-T", "botclient", "--bots", str(BOTS), *args, check=False)
     lines = proc.stdout.splitlines()
     report = "\n".join(line for line in lines if not line.startswith("match ")) or proc.stderr.strip()

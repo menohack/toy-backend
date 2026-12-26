@@ -32,6 +32,8 @@ class Echo(unittest.TestCase):
     def test_every_ping_reaches_every_store_exactly_once(self):
         pingers = stack.docker("compose", "--profile", "echo", "ps", "-q", *(f"echo-{s}" for s in STORES)).stdout.split()
         self.assertGreaterEqual(len(pingers), len(STORES), "start them: docker compose --profile echo up -d --build")
+        # Compose only waits for the pingers to run, and pausing one before its first ping would prove nothing.
+        stack.poll(counters, lambda c: all(c[store].get("sent", 0) for store in STORES), timeout_s=60, interval_s=1)
         try:
             for container in pingers:
                 stack.docker("exec", container, "touch", "/tmp/pause")
